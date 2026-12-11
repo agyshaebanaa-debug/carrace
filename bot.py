@@ -54,6 +54,7 @@ ensure_dependencies()
 # ==============================================================================
 # 2. ОСНОВНЫЕ ИМПОРТЫ
 # ==============================================================================
+from array import array
 import asyncio
 import json
 import logging
@@ -62,8 +63,10 @@ import os
 import random
 import sqlite3
 import tempfile
+import urllib.request
+import wave
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional, Tuple
 
 import aiohttp
@@ -95,19 +98,20 @@ ADMIN_ID: int = 8968493605
 CHANNEL_ID: str = "@cars_race_1"
 
 # Параметры ставок и экономики
-MIN_BET: int = 15
-MAX_BET: int = 50
-MIN_PARTICIPANTS: int = 3       # Минимум игроков для запуска реального заезда
-MAX_CARS: int = 10              # Количество машин на трассе (1 машина = 1 игрок)
-COMMISSION_RATE: float = 0.20   # 20% комиссия бота, 80% идёт в призовой фонд
-PRIZE_SHARES: Tuple[float, float, float] = (0.50, 0.30, 0.20)  # Топ-1 / Топ-2 / Топ-3
-
-# Параметры расписания и видео
-BET_CLOSE_MINUTE: int = 55      # В XX:55 ставки закрываются и стартует рендер видео
-RACE_DURATION_SEC: int = 15     # Длительность анимации гонки в секундах
-RACE_FPS: int = 30              # Кадров в секунду (15 * 30 = 450 кадров)
-RESULT_DELAY_SEC: int = 15      # Задержка таблицы после гифки (без спойлера!)
+# Параметры расписания и видео (строго по МСК — UTC+3)
+MSK_TZ = timezone(timedelta(hours=3))
+BET_CLOSE_MINUTE: int = 55      # В XX:55 МСК ставки закрываются и стартует рендер видео
+RACE_DURATION_SEC: int = 15     # Длительность видео гонки в секундах
+RACE_FPS: int = 25              # Кадров в секунду (компактно, плавно и быстро рендерится)
+RESULT_DELAY_SEC: int = 15      # Задержка таблицы после видео (без спойлера!)
 DB_PATH: str = "race_bot.db"
+FONT_CACHE_PATH: str = "race_font_bold.ttf"
+
+
+def now_msk() -> datetime:
+    """Возвращает текущее московское время (UTC+3), независимо от часового пояса сервера/телефона."""
+    return datetime.now(MSK_TZ)
+
 
 # Настройка логирования
 logging.basicConfig(
@@ -119,48 +123,105 @@ logger = logging.getLogger("CarRaceBot")
 
 
 # ==============================================================================
-# 4. СОСТОЯНИЯ FSM И МОДЕЛИ ДАННЫХ
+# 5. ПРЯМОЙ КЛИЕНТ TELEGRAM BOT API (Bot API 10.3 Rich Blocks + Buttons Inside)
 # ==============================================================================
-class BetStates(StatesGroup):
-    """Состояния ввода суммы ставки игроком."""
-    waiting_amount = State()
+def rich_text_bold(text: str) -> Dict[str, Any]:
+    """Жирный фрагмент RichText для InputRichMessage."""
+    return {"type": "bold", "text": text}
 
 
-@dataclass
-class RacerEntry:
-    """Участник конкретного заезда (занимает одну из 10 машин)."""
-    car_number: int
-    user_id: int
-    username: str
-    full_name: str
-    stars: int
-    charge_id: str = ""
-    is_dummy: bool = False
-
-    @property
-    def display_handle(self) -> str:
-        """Возвращает @username или имя, если юзернейма нет."""
-        if self.username:
-            return f"@{self.username}"
-        clean = (self.full_name or f"Игрок_{self.car_number}").strip()
-        return clean[:16]
-
-    @property
-    def display_name(self) -> str:
-        """Короткое имя для колонки «Имя» в таблице."""
-        clean = (self.full_name or self.username or f"Car #{self.car_number}").strip()
-        return clean[:18]
+def rich_text_italic(text: str) -> Dict[str, Any]:
+    """Курсивный фрагмент RichText для InputRichMessage."""
+    return {"type": "italic", "text": text}
 
 
-# ==============================================================================
-# 5. ПРЯМОЙ КЛИЕНТ TELEGRAM BOT API (Bot API 9.4+ / 10.1+ / sendGift)
-# ==============================================================================
+def rich_p(*parts: Any) -> Dict[str, Any]:
+    """Абзац (InputRichBlockParagraph). Принимает строки и RichText-объекты."""
+    if len(parts) == 1:
+        return {"type": "paragraph", "text": parts[0]}
+    return {"type": "paragraph", "text": list(parts)}
+
+
+def rich_btn(
+    text: str,
+    url: Optional[str] = None,
+    callback_data: Optional[str] = None,
+    style: Optional[str] = None,
+) -> Dict[str, Any]:
+    """
+    Кнопка ВНУТРИ сообщения (RichMessageButton, Bot API 10.3).
+    style: 'primary' (синяя), 'success' (зелёная), 'danger' (красная) или None (тёмно-серая капсула).
+    """
+    btn: Dict[str, Any] = {"text": text}
+    if style:
+        btn["style"] = style
+    if url:
+        btn["url"] = url
+    elif callback_data:
+        btn["callback_data"] = callback_data
+    return btn
+
+
+def rich_button_row(buttons: List[Dict[str, Any]], align: str = "center") -> Dict[str, Any]:
+    """Строка кнопок ВНУТРИ пузыря сообщения (InputRichBlockButtons, 1–8 кнопок в ряду)."""
+    return {
+        "type": "buttons",
+        "align": align,
+        "buttons": buttons,
+    }
+
+
+def rich_table(
+    headers: List[str],
+    rows: List[List[Any]],
+    alignments: Optional[List[str]] = None,
+    bordered: bool = True,
+    compact: bool = False,
+) -> Dict[str, Any]:
+    """Нативная таблица с рамками (InputRichBlockTable, Bot API 10.2+)."""
+    col_count = len(headers) if headers else (len(rows[0]) if rows else 0)
+    aligns = alignments or ["left"] * col_count
+    cells: List[List[Dict[str, Any]]] = []
+
+    if headers:
+        header_row = []
+        for idx, h in enumerate(headers):
+            header_row.append(
+                {
+                    "text": rich_text_bold(h),
+                    "is_header": True,
+                    "align": aligns[idx] if idx < len(aligns) else "left",
+                    "valign": "middle",
+                }
+            )
+        cells.append(header_row)
+
+    for row in rows:
+        cell_row = []
+        for idx, val in enumerate(row):
+            cell_row.append(
+                {
+                    "text": val,
+                    "align": aligns[idx] if idx < len(aligns) else "left",
+                    "valign": "middle",
+                }
+            )
+        cells.append(cell_row)
+
+    return {
+        "type": "table",
+        "cells": cells,
+        "is_bordered": bordered,
+        "is_compact": compact,
+    }
+
+
 class TelegramRawAPI:
     """
-    Обёртка над прямыми HTTP-запросами к Telegram Bot API.
-    Гарантирует работу новейших возможностей вне зависимости от версии aiogram:
-      - sendRichMessage (нативные таблицы с рамками, Bot API 10.1+)
-      - style="primary" / "success" / "danger" на инлайн-кнопках (Bot API 9.4+)
+    Прямой клиент Telegram Bot API 10.3+:
+      - sendRichMessage / editMessageText с rich_message.blocks:
+          • нативные таблицы (InputRichBlockTable)
+          • капсульные кнопки прямо ВНУТРИ сообщения (InputRichBlockButtons)
       - getAvailableGifts / sendGift (подарки Telegram со звёздного баланса бота)
       - refundStarPayment (автовозврат Stars)
     """
@@ -187,83 +248,79 @@ class TelegramRawAPI:
             async with session.post(url, json=payload or {}) as resp:
                 data = await resp.json(content_type=None)
                 if not data.get("ok"):
-                    logger.warning(f"Telegram API [{method}] error: {data}")
+                    desc = str(data.get("description", ""))
+                    if "message is not modified" not in desc.lower():
+                        logger.warning(f"Telegram API [{method}] error: {data}")
                 return data
         except Exception as exc:
             logger.error(f"Telegram API [{method}] exception: {exc}")
             return {"ok": False, "description": str(exc)}
 
-    async def send_styled_message(
+    async def send_rich_blocks(
         self,
         chat_id: Any,
-        text: str,
-        inline_keyboard: Optional[List[List[Dict[str, Any]]]] = None,
-        parse_mode: str = "HTML",
-        disable_web_page_preview: bool = True,
-    ) -> Dict[str, Any]:
-        """Отправляет сообщение со стилизованными инлайн-кнопками (style='primary'/'success'/'danger')."""
-        payload: Dict[str, Any] = {
-            "chat_id": chat_id,
-            "text": text,
-            "parse_mode": parse_mode,
-            "link_preview_options": {"is_disabled": disable_web_page_preview},
-        }
-        if inline_keyboard:
-            payload["reply_markup"] = {"inline_keyboard": inline_keyboard}
-        return await self.call("sendMessage", payload)
-
-    async def edit_styled_message(
-        self,
-        chat_id: Any,
-        message_id: int,
-        text: str,
-        inline_keyboard: Optional[List[List[Dict[str, Any]]]] = None,
-        parse_mode: str = "HTML",
-    ) -> Dict[str, Any]:
-        """Редактирует сообщение со стилизованными инлайн-кнопками."""
-        payload: Dict[str, Any] = {
-            "chat_id": chat_id,
-            "message_id": message_id,
-            "text": text,
-            "parse_mode": parse_mode,
-            "link_preview_options": {"is_disabled": True},
-        }
-        if inline_keyboard is not None:
-            payload["reply_markup"] = {"inline_keyboard": inline_keyboard}
-        return await self.call("editMessageText", payload)
-
-    async def send_rich_message(
-        self,
-        chat_id: Any,
-        markdown_text: str,
-        inline_keyboard: Optional[List[List[Dict[str, Any]]]] = None,
-        fallback_html: Optional[str] = None,
+        blocks: List[Dict[str, Any]],
+        fallback_html: str,
+        fallback_keyboard: Optional[List[List[Dict[str, Any]]]] = None,
     ) -> Dict[str, Any]:
         """
-        Отправляет нативное Rich-сообщение с таблицей через sendRichMessage (Bot API 10.1+).
-        Если сервер/клиент отклонит метод, автоматически отправляет резервный HTML-вариант.
+        Отправляет Rich-сообщение (таблицы + кнопки ВНУТРИ пузыря сообщения).
+        Если клиент/сервер отклонит запрос, автоматически отправляет резервное HTML-сообщение.
         """
         payload: Dict[str, Any] = {
             "chat_id": chat_id,
             "rich_message": {
-                "markdown": markdown_text,
+                "blocks": blocks,
             },
         }
-        if inline_keyboard:
-            payload["reply_markup"] = {"inline_keyboard": inline_keyboard}
-
         res = await self.call("sendRichMessage", payload)
         if res.get("ok"):
             return res
 
-        # Резервная отправка обычным сообщением, чтобы результаты гарантированно дошли
-        logger.warning("sendRichMessage не прошёл, использую резервный sendMessage.")
-        return await self.send_styled_message(
-            chat_id=chat_id,
-            text=fallback_html or f"<pre>{markdown_text}</pre>",
-            inline_keyboard=inline_keyboard,
-            parse_mode="HTML",
-        )
+        logger.warning("sendRichMessage (blocks) не прошёл, использую резервный sendMessage.")
+        fb_payload: Dict[str, Any] = {
+            "chat_id": chat_id,
+            "text": fallback_html,
+            "parse_mode": "HTML",
+            "link_preview_options": {"is_disabled": True},
+        }
+        if fallback_keyboard:
+            fb_payload["reply_markup"] = {"inline_keyboard": fallback_keyboard}
+        return await self.call("sendMessage", fb_payload)
+
+    async def edit_rich_blocks(
+        self,
+        chat_id: Any,
+        message_id: int,
+        blocks: List[Dict[str, Any]],
+        fallback_html: str,
+        fallback_keyboard: Optional[List[List[Dict[str, Any]]]] = None,
+    ) -> Dict[str, Any]:
+        """
+        Редактирует существующее Rich-сообщение на месте (с сохранением таблиц и внутренних кнопок).
+        """
+        payload: Dict[str, Any] = {
+            "chat_id": chat_id,
+            "message_id": message_id,
+            "rich_message": {
+                "blocks": blocks,
+            },
+        }
+        res = await self.call("editMessageText", payload)
+        if res.get("ok") or "message is not modified" in str(res.get("description", "")).lower():
+            return res
+
+        logger.warning("editMessageText (rich_message) не прошёл, использую резервный editMessageText.")
+        fb_payload: Dict[str, Any] = {
+            "chat_id": chat_id,
+            "message_id": message_id,
+            "text": fallback_html,
+            "parse_mode": "HTML",
+            "link_preview_options": {"is_disabled": True},
+        }
+        if fallback_keyboard is not None:
+            fb_payload["reply_markup"] = {"inline_keyboard": fallback_keyboard}
+        return await self.call("editMessageText", fb_payload)
 
     async def get_available_gifts(self) -> List[Dict[str, Any]]:
         """
@@ -438,7 +495,7 @@ class Database:
                 return dict(row) if row else None
 
     async def create_race(self) -> Dict[str, Any]:
-        now_iso = datetime.now().isoformat()
+        now_iso = now_msk().isoformat()
         async with aiosqlite.connect(self.path) as db:
             cur = await db.execute(
                 "INSERT INTO races (status, created_at, announced) VALUES ('open', ?, 0)",
@@ -465,7 +522,7 @@ class Database:
             if status in ("finished", "cancelled"):
                 await db.execute(
                     "UPDATE races SET status = ?, finished_at = ?, total_pool = COALESCE(?, total_pool) WHERE id = ?",
-                    (status, datetime.now().isoformat(), total_pool, race_id),
+                    (status, now_msk().isoformat(), total_pool, race_id),
                 )
             else:
                 await db.execute("UPDATE races SET status = ? WHERE id = ?", (status, race_id))
@@ -541,7 +598,7 @@ class Database:
                         stars,
                         charge_id,
                         1 if is_dummy else 0,
-                        datetime.now().isoformat(),
+                        now_msk().isoformat(),
                     ),
                 )
                 if not is_dummy:
@@ -592,184 +649,185 @@ class Database:
 
 
 # ==============================================================================
-# 7. ГЕНЕРАТОР 15-СЕКУНДНОЙ АНИМАЦИИ ГОНКИ (Pillow + FFmpeg)
+# 7. ГЕНЕРАТОР КОМПАКТНОЙ 15-СЕКУНДНОЙ ГОНКИ СО СВЕТОФОРОМ, КАМЕРОЙ И ЗВУКОМ
 # ==============================================================================
 class RaceVideoGenerator:
     """
-    Генерирует зрелищное 15-секундное видео гонки 10 машин (MP4 без звука,
-    чтобы Telegram воспроизводил его как зацикленную GIF через sendAnimation).
+    Компактный (640×420) генератор 15-секундной гонки со звуком:
+      • Надёжная кириллица (проверка реальных глифов + автозагрузка шрифта при отсутствии).
+      • Стартовое табло F1 сверху: 3 красных круга загораются по очереди -> зелёный СТАРТ!
+      • Приближенная длинная трасса (3150 px) и плавная follow-камера за лидером + мини-карта сверху.
+      • Синтезированная звуковая дорожка: сигналы светофора, перегазовка на старте,
+        динамический рёв мотора (зависит от скорости лидера), нитро-ускорение и финишная фанфара.
     """
 
-    WIDTH = 960
-    HEIGHT = 720
-    HUD_HEIGHT = 64
-    CURB_HEIGHT = 12
-    START_X = 76
-    FINISH_X = 880
-    CAR_W = 68
-    CAR_H = 34
+    WIDTH = 640
+    HEIGHT = 420
+    HUD_HEIGHT = 50
+    CURB_HEIGHT = 8
+    WORLD_START_X = 115.0
+    WORLD_FINISH_X = 3150.0
+    CAR_W = 54
+    CAR_H = 22
 
-    # 10 ярких контрастных цветов болидов
+    # Тайминг гонки (15.0 секунд)
+    LIGHTS_ON_TIMES = (0.50, 1.30, 2.10)  # Загорание 1-го, 2-го и 3-го красного круга
+    GO_TIME = 2.90                        # Зелёный сигнал и старт машин!
+
     CAR_PALETTE = [
-        (239, 68, 68),    # #1 Красный (Ferrari)
-        (59, 130, 246),   # #2 Синий (Racing Blue)
-        (34, 197, 94),    # #3 Зелёный (Emerald)
-        (250, 204, 21),   # #4 Жёлтый (Taxi Turbo)
-        (168, 85, 247),   # #5 Фиолетовый (Neon Purple)
-        (249, 115, 22),   # #6 Оранжевый (McLaren)
-        (6, 182, 212),    # #7 Бирюзовый (Cyan)
-        (236, 72, 153),   # #8 Розовый (Hot Pink)
-        (226, 232, 240),  # #9 Белый (Pearl)
-        (132, 204, 22),   # #10 Лаймовый (Acid Lime)
+        (239, 68, 68),    # #1 Красный
+        (59, 130, 246),   # #2 Синий
+        (34, 197, 94),    # #3 Зелёный
+        (250, 204, 21),   # #4 Жёлтый
+        (168, 85, 247),   # #5 Фиолетовый
+        (249, 115, 22),   # #6 Оранжевый
+        (6, 182, 212),    # #7 Бирюзовый
+        (236, 72, 153),   # #8 Розовый
+        (226, 232, 240),  # #9 Белый
+        (132, 204, 22),   # #10 Лаймовый
     ]
 
     def __init__(self) -> None:
-        self.font_bold_lg = self._load_font(24, bold=True)
-        self.font_bold_md = self._load_font(17, bold=True)
-        self.font_bold_sm = self._load_font(14, bold=True)
-        self.font_title = self._load_font(34, bold=True)
+        self._font_path = self._resolve_cyrillic_font_path()
+        self.font_bold_lg = self._make_font(18)
+        self.font_bold_md = self._make_font(13)
+        self.font_bold_sm = self._make_font(11)
+        self.font_title = self._make_font(24)
 
     @staticmethod
-    def _load_font(size: int, bold: bool = True) -> ImageFont.FreeTypeFont:
-        """Ищет системный шрифт с поддержкой кириллицы (Windows / Linux / macOS)."""
+    def _font_supports_cyrillic(font_path: str) -> bool:
+        """Проверяет, что TTF-шрифт умеет рисовать кириллицу (а не квадратики .notdef)."""
+        try:
+            f = ImageFont.truetype(font_path, size=20)
+            g1 = bytes(f.getmask("Г"))
+            g2 = bytes(f.getmask("Ж"))
+            g3 = bytes(f.getmask("Я"))
+            return len(g1) > 0 and (g1 != g2) and (g2 != g3)
+        except Exception:
+            return False
+
+    @classmethod
+    def _resolve_cyrillic_font_path(cls) -> Optional[str]:
+        """Ищет системный шрифт с кириллицей (Android/Termux/Linux/Windows/macOS) или скачивает 1 раз."""
         candidates = [
-            # Windows
-            "C:/Windows/Fonts/arialbd.ttf" if bold else "C:/Windows/Fonts/arial.ttf",
-            "C:/Windows/Fonts/segoeuib.ttf" if bold else "C:/Windows/Fonts/segoeui.ttf",
-            "C:/Windows/Fonts/calibrib.ttf",
+            FONT_CACHE_PATH,
+            # Android / Termux
+            "/system/fonts/Roboto-Bold.ttf",
+            "/system/fonts/NotoSans-Bold.ttf",
+            "/system/fonts/DroidSans-Bold.ttf",
+            "/data/data/com.termux/files/usr/share/fonts/TTF/DejaVuSans-Bold.ttf",
             # Linux
             "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
             "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
+            "/usr/share/fonts/truetype/noto/NotoSans-Bold.ttf",
             "/usr/share/fonts/truetype/ubuntu/Ubuntu-B.ttf",
             "/usr/share/fonts/truetype/freefont/FreeSansBold.ttf",
+            # Windows
+            "C:/Windows/Fonts/arialbd.ttf",
+            "C:/Windows/Fonts/segoeuib.ttf",
+            "C:/Windows/Fonts/calibrib.ttf",
             # macOS
             "/System/Library/Fonts/Supplemental/Arial Bold.ttf",
-            "/System/Library/Fonts/Helvetica.ttc",
         ]
         for path in candidates:
-            if os.path.exists(path):
-                try:
-                    return ImageFont.truetype(path, size=size)
-                except Exception:
-                    continue
+            if os.path.exists(path) and cls._font_supports_cyrillic(path):
+                logger.info(f"Выбран шрифт с кириллицей: {path}")
+                return path
+
+        # Если системного шрифта с кириллицей нет — скачиваем DejaVuSans-Bold.ttf один раз в кэш
+        mirrors = [
+            "https://github.com/dejavu-fonts/dejavu-fonts/raw/master/ttf/DejaVuSans-Bold.ttf",
+            "https://raw.githubusercontent.com/googlefonts/roboto/main/src/hinted/Roboto-Bold.ttf",
+        ]
+        for url in mirrors:
+            try:
+                logger.info(f"Скачиваю шрифт с поддержкой кириллицы: {url} ...")
+                req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+                with urllib.request.urlopen(req, timeout=15) as resp:
+                    data = resp.read()
+                with open(FONT_CACHE_PATH, "wb") as fh:
+                    fh.write(data)
+                if cls._font_supports_cyrillic(FONT_CACHE_PATH):
+                    logger.info(f"Шрифт успешно сохранён в {FONT_CACHE_PATH}")
+                    return FONT_CACHE_PATH
+            except Exception as exc:
+                logger.warning(f"Не удалось скачать шрифт {url}: {exc}")
+
+        return None
+
+    def _make_font(self, size: int) -> ImageFont.FreeTypeFont:
+        if self._font_path:
+            try:
+                return ImageFont.truetype(self._font_path, size=size)
+            except Exception:
+                pass
         return ImageFont.load_default()
-
-    def _build_track_background(self, racers_by_car: Dict[int, RacerEntry]) -> Image.Image:
-        """Рисует статичный фон трассы (асфальт, поребрики, разметка, старт, финиш)."""
-        img = Image.new("RGB", (self.WIDTH, self.HEIGHT), (15, 23, 42))
-        draw = ImageDraw.Draw(img)
-
-        track_top = self.HUD_HEIGHT + self.CURB_HEIGHT
-        track_bottom = self.HEIGHT - self.CURB_HEIGHT
-        lane_h = (track_bottom - track_top) / MAX_CARS
-
-        # Поребрики (красно-белые шашки сверху и снизу)
-        stripe_w = 24
-        for x in range(0, self.WIDTH, stripe_w):
-            color = (220, 38, 38) if (x // stripe_w) % 2 == 0 else (241, 245, 249)
-            draw.rectangle([x, self.HUD_HEIGHT, x + stripe_w, track_top], fill=color)
-            draw.rectangle([x, track_bottom, x + stripe_w, self.HEIGHT], fill=color)
-
-        # Полосы трассы (чередующийся оттенок тёмного асфальта)
-        for i in range(MAX_CARS):
-            y0 = int(track_top + i * lane_h)
-            y1 = int(track_top + (i + 1) * lane_h)
-            asphalt = (30, 36, 48) if i % 2 == 0 else (24, 29, 40)
-            draw.rectangle([0, y0, self.WIDTH, y1], fill=asphalt)
-
-            # Пунктирный разделитель дорожек
-            if i > 0:
-                for dx in range(self.START_X, self.FINISH_X, 34):
-                    draw.line([(dx, y0), (dx + 16, y0)], fill=(71, 85, 105), width=2)
-
-            # Номер дорожки на старте
-            car_num = i + 1
-            cy = (y0 + y1) // 2
-            badge_col = self.CAR_PALETTE[i] if car_num in racers_by_car else (55, 65, 81)
-            draw.rounded_rectangle([10, cy - 15, 42, cy + 15], radius=6, fill=badge_col)
-            num_txt = str(car_num)
-            bbox = draw.textbbox((0, 0), num_txt, font=self.font_bold_md)
-            tw, th = bbox[2] - bbox[0], bbox[3] - bbox[1]
-            text_col = (15, 23, 42) if car_num in (4, 9, 10) else (255, 255, 255)
-            draw.text((26 - tw // 2, cy - th // 2 - 2), num_txt, fill=text_col, font=self.font_bold_md)
-
-        # Вертикальные маркеры дистанции 25%, 50%, 75%
-        dist = self.FINISH_X - self.START_X
-        for frac in (0.25, 0.50, 0.75):
-            mx = int(self.START_X + dist * frac)
-            draw.line([(mx, track_top), (mx, track_bottom)], fill=(51, 65, 85), width=1)
-
-        # Стартовая линия
-        draw.line([(self.START_X, track_top), (self.START_X, track_bottom)], fill=(226, 232, 240), width=3)
-
-        # Финишная клетчатая линия
-        cell = 10
-        for row_idx, fy in enumerate(range(track_top, track_bottom, cell)):
-            for col_idx in range(3):
-                fx = self.FINISH_X + col_idx * cell
-                is_white = (row_idx + col_idx) % 2 == 0
-                c = (248, 250, 252) if is_white else (15, 23, 42)
-                draw.rectangle([fx, fy, fx + cell, min(fy + cell, track_bottom)], fill=c)
-
-        return img
 
     def _simulate_race(
         self,
         racers: List[RacerEntry],
         total_frames: int,
-    ) -> Tuple[Dict[int, List[float]], Dict[int, List[bool]], List[RacerEntry]]:
+    ) -> Tuple[Dict[int, List[float]], Dict[int, List[bool]], List[RacerEntry], float]:
         """
-        Честно симулирует физику движения всех участвующих машин.
-        Возвращает:
-          - positions[car_number] = список координат X (нос машины) для каждого кадра
-          - boosts[car_number] = список булевых флагов турбо-ускорения (для анимации огня)
-          - ranking = итоговый список RacerEntry от 1-го до последнего места
+        Симулирует 15-секундный заезд:
+          • 0.0с–2.9с: машины стоят на стартовой решётке (лёгкая вибрация от газа).
+          • 2.9с–13.4с: плотная борьба с обгонами и нитро-ускорениями до финиша (WORLD_FINISH_X).
+          • 13.4с–15.0с: финишный выкат и подиум.
+        Возвращает: (positions, boosts, ranking, winner_finish_sec).
         """
-        # Оставляем ~1.4 секунды в конце на показ финишного подиума
-        active_race_frames = int(total_frames * 0.90)
-        finish_dist = float(self.FINISH_X - self.START_X)
+        go_frame = int(self.GO_TIME * RACE_FPS)
+        target_finish_frame = int(13.4 * RACE_FPS)
+        race_frames = max(1, target_finish_frame - go_frame)
+        track_dist = self.WORLD_FINISH_X - self.WORLD_START_X
 
-        # У каждой машины уникальная волна скорости + случайные рывки, чтобы были яркие обгоны
         car_params = {}
         for r in racers:
             car_params[r.car_number] = {
-                "base": random.uniform(0.92, 1.08),
-                "freq1": random.uniform(1.8, 3.6),
+                "base": random.uniform(0.95, 1.05),
+                "freq1": random.uniform(2.0, 3.8),
                 "phase1": random.uniform(0, math.tau),
-                "freq2": random.uniform(4.5, 8.5),
+                "freq2": random.uniform(4.8, 8.2),
                 "phase2": random.uniform(0, math.tau),
-                "boost_frame": random.randint(int(active_race_frames * 0.25), int(active_race_frames * 0.82)),
-                "boost_len": random.randint(25, 50),
-                "boost_power": random.uniform(0.30, 0.58),
+                "boost_frame": random.randint(int(race_frames * 0.22), int(race_frames * 0.85)),
+                "boost_len": random.randint(20, 42),
+                "boost_power": random.uniform(0.28, 0.52),
+                "launch_kick": random.uniform(0.92, 1.12),
             }
 
-        # Первичная симуляция сырых траекторий
-        raw_trajs: Dict[int, List[float]] = {}
-        boosts: Dict[int, List[bool]] = {}
-        for r in racers:
-            p = car_params[r.car_number]
-            traj = [0.0]
-            b_flags = [False]
-            cur_x = 0.0
-            for f in range(1, total_frames):
-                t = f / float(active_race_frames)
-                wave = (
-                    0.26 * math.sin(t * p["freq1"] * math.pi + p["phase1"])
-                    + 0.14 * math.cos(t * p["freq2"] * math.pi + p["phase2"])
-                )
-                in_boost = p["boost_frame"] <= f <= (p["boost_frame"] + p["boost_len"])
-                boost_add = p["boost_power"] if in_boost else 0.0
-                jitter = random.uniform(-0.10, 0.12)
-                speed = max(0.25, p["base"] + wave + boost_add + jitter)
-                cur_x += speed
-                traj.append(cur_x)
-                b_flags.append(in_boost)
-            raw_trajs[r.car_number] = traj
-            boosts[r.car_number] = b_flags
+        # Просчитываем сырые шаги с лёгким rubber-banding, чтобы пелотон шёл плотно в камере
+        raw_trajs: Dict[int, List[float]] = {r.car_number: [0.0] * total_frames for r in racers}
+        boosts: Dict[int, List[bool]] = {r.car_number: [False] * total_frames for r in racers}
 
-        # Нормируем масштаб так, чтобы самый быстрый болид пересёк финиш ровно на ~88% длительности
-        winner_dist_at_target = max(raw_trajs[r.car_number][active_race_frames] for r in racers)
-        scale = finish_dist / winner_dist_at_target
+        cur_vals = {r.car_number: 0.0 for r in racers}
+        for f in range(go_frame, total_frames):
+            rf = f - go_frame
+            t = rf / float(race_frames)
+            # Плавный разгон с места за первые 0.7с
+            accel_ramp = min(1.0, rf / (0.70 * RACE_FPS))
+            leader_val = max(cur_vals.values()) if cur_vals else 0.0
+
+            for r in racers:
+                cn = r.car_number
+                p = car_params[cn]
+                wave = (
+                    0.22 * math.sin(t * p["freq1"] * math.pi + p["phase1"])
+                    + 0.12 * math.cos(t * p["freq2"] * math.pi + p["phase2"])
+                )
+                in_boost = p["boost_frame"] <= rf <= (p["boost_frame"] + p["boost_len"])
+                boost_add = p["boost_power"] if in_boost else 0.0
+                # Небольшой слипстрим для отстающих, чтобы в приближенной камере шла борьба
+                gap = max(0.0, leader_val - cur_vals[cn])
+                slipstream = min(0.16, gap * 0.004) if t < 0.88 else 0.0
+                jitter = random.uniform(-0.08, 0.10)
+
+                speed = max(0.30, (p["base"] + wave + boost_add + slipstream + jitter))
+                speed *= (0.28 + 0.72 * accel_ramp * p["launch_kick"])
+                cur_vals[cn] += speed
+                raw_trajs[cn][f] = cur_vals[cn]
+                boosts[cn][f] = in_boost
+
+        winner_raw_at_target = max(raw_trajs[r.car_number][target_finish_frame] for r in racers)
+        scale = track_dist / max(1e-6, winner_raw_at_target)
 
         positions: Dict[int, List[float]] = {}
         finish_frame_map: Dict[int, float] = {}
@@ -779,112 +837,350 @@ class RaceVideoGenerator:
             xs: List[float] = []
             exact_finish: Optional[float] = None
             for f in range(total_frames):
-                x_pos = self.START_X + raw_trajs[cn][f] * scale
-                if exact_finish is None and x_pos >= self.FINISH_X:
-                    # Линейная интерполяция точного момента пересечения линии (без ничьих!)
-                    prev_x = xs[-1] if xs else float(self.START_X)
-                    frac = (self.FINISH_X - prev_x) / max(1e-6, (x_pos - prev_x))
-                    exact_finish = (f - 1) + frac
-                # После финиша плавно тормозим за линией
-                if x_pos > self.FINISH_X + 38:
-                    x_pos = self.FINISH_X + 38 + (x_pos - (self.FINISH_X + 38)) * 0.12
-                    x_pos = min(x_pos, float(self.WIDTH - 14))
+                if f < go_frame:
+                    # Лёгкая дрожь мотора на старте во время перегазовки
+                    t_sec = f / float(RACE_FPS)
+                    rev_shake = 1.2 * math.sin(f * 1.9) if (0.85 <= t_sec <= 1.15 or 1.75 <= t_sec <= 2.05) else 0.0
+                    x_pos = self.WORLD_START_X + rev_shake
+                else:
+                    x_pos = self.WORLD_START_X + raw_trajs[cn][f] * scale
+                    if exact_finish is None and x_pos >= self.WORLD_FINISH_X:
+                        prev_x = xs[-1] if xs else self.WORLD_START_X
+                        frac = (self.WORLD_FINISH_X - prev_x) / max(1e-6, (x_pos - prev_x))
+                        exact_finish = (f - 1) + frac
+                    if x_pos > self.WORLD_FINISH_X + 95:
+                        x_pos = self.WORLD_FINISH_X + 95 + (x_pos - (self.WORLD_FINISH_X + 95)) * 0.15
                 xs.append(x_pos)
 
             positions[cn] = xs
-            # Если кто-то не доехал к концу ролика, сортируем по пройденной дистанции
             if exact_finish is not None:
                 finish_frame_map[cn] = exact_finish
             else:
-                finish_frame_map[cn] = total_frames + (self.FINISH_X - xs[-1])
+                finish_frame_map[cn] = total_frames + (self.WORLD_FINISH_X - xs[-1])
 
         ranking = sorted(racers, key=lambda r: finish_frame_map[r.car_number])
-        return positions, boosts, ranking
+        winner_finish_sec = min(RACE_DURATION_SEC - 1.0, finish_frame_map[ranking[0].car_number] / float(RACE_FPS))
+        return positions, boosts, ranking, winner_finish_sec
+
+    def _synthesize_race_audio(
+        self,
+        wav_path: str,
+        racers: List[RacerEntry],
+        positions: Dict[int, List[float]],
+        boosts: Dict[int, List[bool]],
+        winner_finish_sec: float,
+    ) -> None:
+        """
+        Генерирует 15-секундную звуковую дорожку (.wav, 22050 Hz, mono):
+          • 3 коротких сигнала зажигания красных огней + яркий сигнал СТАРТ!
+          • Перегазовка на стартовой линии («врум-врум») + динамический звук мотора во время гонки.
+          • Звук турбо-ускорения, когда лидер включает нитро.
+          • Финишная победная фанфара при пересечении черты.
+        """
+        sr = 22050
+        total_frames = RACE_DURATION_SEC * RACE_FPS
+        samples_per_frame = sr // RACE_FPS
+        total_samples = total_frames * samples_per_frame
+
+        # Вычисляем скорость лидера и флаг буста для каждого видеокадра
+        leader_speeds: List[float] = []
+        leader_boosts: List[bool] = []
+        prev_lead_x = self.WORLD_START_X
+        for f in range(total_frames):
+            lead_r = max(racers, key=lambda r: positions[r.car_number][f])
+            lx = positions[lead_r.car_number][f]
+            spd = max(0.0, lx - prev_lead_x)
+            prev_lead_x = lx
+            leader_speeds.append(spd)
+            leader_boosts.append(boosts[lead_r.car_number][f])
+
+        buf = array("h", [0] * total_samples)
+        eng_phase = 0.0
+        whine_phase = 0.0
+        lp_noise = 0.0
+        twopi = math.tau
+
+        # Ноты победной фанфары (C5, E5, G5, C6)
+        fanfare_notes = (523.25, 659.25, 783.99, 1046.50)
+
+        for idx in range(total_samples):
+            t = idx / float(sr)
+            f_idx = min(total_frames - 1, idx // samples_per_frame)
+            sample = 0.0
+
+            # 1. Звук мотора / газа (перегазовка на старте -> разгон -> переключения передач -> выкат)
+            if t < self.GO_TIME:
+                # Холостой ход + две короткие перегазовки («врум-врум!»)
+                rev = 0.0
+                for blip_t in (0.95, 1.85):
+                    dt_b = abs(t - blip_t)
+                    if dt_b < 0.22:
+                        rev = max(rev, math.cos((dt_b / 0.22) * (math.pi * 0.5)))
+                eng_freq = 56.0 + 62.0 * rev
+                eng_amp = 0.14 + 0.13 * rev
+            elif t < winner_finish_sec:
+                # Активный разгон + динамика от скорости лидера + циклы передач
+                race_t = t - self.GO_TIME
+                norm_spd = min(1.4, leader_speeds[f_idx] / 12.0)
+                gear_cycle = (race_t % 2.4) / 2.4
+                boost_bonus = 36.0 if leader_boosts[f_idx] else 0.0
+                eng_freq = 86.0 + 48.0 * norm_spd + 28.0 * gear_cycle + boost_bonus
+                eng_amp = 0.21 + (0.06 if leader_boosts[f_idx] else 0.0)
+            else:
+                # Плавный выкат после финиша
+                after_t = t - winner_finish_sec
+                fade = max(0.0, 1.0 - after_t / 1.4)
+                eng_freq = 120.0 * fade + 45.0
+                eng_amp = 0.18 * fade
+
+            eng_phase += twopi * eng_freq / sr
+            if eng_phase > twopi:
+                eng_phase -= twopi
+            engine_wave = (
+                0.52 * math.sin(eng_phase)
+                + 0.30 * math.sin(2.0 * eng_phase)
+                + 0.18 * math.sin(3.0 * eng_phase)
+            )
+
+            # Мягкий выхлоп / шум шин (однополюсный НЧ-фильтр)
+            white = random.uniform(-1.0, 1.0)
+            lp_noise = lp_noise * 0.86 + white * 0.14
+            sample += engine_wave * eng_amp + lp_noise * (eng_amp * 0.32)
+
+            # 2. Свист турбины (нитро)
+            if t >= self.GO_TIME and t < winner_finish_sec and leader_boosts[f_idx]:
+                whine_phase += twopi * 560.0 / sr
+                if whine_phase > twopi:
+                    whine_phase -= twopi
+                sample += 0.085 * math.sin(whine_phase)
+
+            # 3. Сигналы стартового табло (3 красных круга -> зелёный СТАРТ)
+            for bt in self.LIGHTS_ON_TIMES:
+                dt = t - bt
+                if 0.0 <= dt < 0.22:
+                    env = min(1.0, dt / 0.015) * min(1.0, (0.22 - dt) / 0.03)
+                    sample += 0.34 * env * (math.sin(twopi * 523.25 * dt) + 0.3 * math.sin(twopi * 1046.5 * dt))
+
+            dt_go = t - self.GO_TIME
+            if 0.0 <= dt_go < 0.48:
+                env = min(1.0, dt_go / 0.012) * math.exp(-dt_go * 4.2)
+                sample += 0.40 * env * (
+                    math.sin(twopi * 1046.5 * dt_go)
+                    + 0.45 * math.sin(twopi * 783.99 * dt_go)
+                )
+
+            # 4. Финишная победная фанфара
+            dt_fin = t - winner_finish_sec
+            if 0.0 <= dt_fin < 1.15:
+                note_idx = min(len(fanfare_notes) - 1, int(dt_fin / 0.13))
+                note_t = dt_fin - note_idx * 0.13
+                freq = fanfare_notes[note_idx]
+                decay = 3.2 if note_idx == len(fanfare_notes) - 1 else 7.5
+                env = min(1.0, note_t / 0.01) * math.exp(-note_t * decay)
+                sample += 0.28 * env * (math.sin(twopi * freq * note_t) + 0.25 * math.sin(twopi * freq * 2.0 * note_t))
+
+            # Мягкое ограничение, чтобы не было хрипов
+            clamped = max(-0.95, min(0.95, sample))
+            buf[idx] = int(clamped * 32767)
+
+        with wave.open(wav_path, "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(sr)
+            wf.writeframes(buf.tobytes())
+
+    def _draw_scrolling_track(
+        self,
+        draw: ImageDraw.ImageDraw,
+        cam_x: float,
+    ) -> None:
+        """Рисует приближенный участок трассы в координатах текущей камеры cam_x."""
+        track_top = self.HUD_HEIGHT + self.CURB_HEIGHT
+        track_bottom = self.HEIGHT - self.CURB_HEIGHT
+        lane_h = (track_bottom - track_top) / MAX_CARS
+
+        # Полосы асфальта
+        for i in range(MAX_CARS):
+            y0 = int(track_top + i * lane_h)
+            y1 = int(track_top + (i + 1) * lane_h)
+            asphalt = (30, 36, 48) if i % 2 == 0 else (24, 29, 40)
+            draw.rectangle([0, y0, self.WIDTH, y1], fill=asphalt)
+
+            # Бегущий пунктир разметки
+            if i > 0:
+                dash_step = 44
+                offset = int(cam_x) % dash_step
+                for sx in range(-offset, self.WIDTH + dash_step, dash_step):
+                    draw.line([(sx, y0), (sx + 20, y0)], fill=(64, 77, 98), width=1)
+
+        # Бегущие красно-белые поребрики сверху и снизу
+        stripe_w = 24
+        curb_offset = int(cam_x) % (stripe_w * 2)
+        for sx in range(-curb_offset, self.WIDTH + stripe_w * 2, stripe_w):
+            world_idx = int((sx + cam_x) // stripe_w)
+            col = (220, 38, 38) if world_idx % 2 == 0 else (241, 245, 249)
+            draw.rectangle([sx, self.HUD_HEIGHT, sx + stripe_w, track_top], fill=col)
+            draw.rectangle([sx, track_bottom, sx + stripe_w, self.HEIGHT], fill=col)
+
+        # Метки дистанции (100м, 200м ... 900м) на асфальте
+        total_dist = self.WORLD_FINISH_X - self.WORLD_START_X
+        for step in range(1, 10):
+            wx = self.WORLD_START_X + total_dist * (step / 10.0)
+            sx = int(wx - cam_x)
+            if -30 <= sx <= self.WIDTH + 30:
+                draw.line([(sx, track_top), (sx, track_bottom)], fill=(51, 65, 85), width=2)
+                draw.text((sx + 4, track_top + 3), f"{step * 100}м", fill=(100, 116, 139), font=self.font_bold_sm)
+
+        # Стартовая линия (если в кадре)
+        start_sx = int(self.WORLD_START_X - cam_x)
+        if -10 <= start_sx <= self.WIDTH + 10:
+            draw.line([(start_sx, track_top), (start_sx, track_bottom)], fill=(226, 232, 240), width=3)
+
+        # Клетчатая финишная линия (если в кадре)
+        fin_sx = int(self.WORLD_FINISH_X - cam_x)
+        if -30 <= fin_sx <= self.WIDTH + 30:
+            cell = 10
+            for r_idx, fy in enumerate(range(track_top, track_bottom, cell)):
+                for c_idx in range(3):
+                    fx = fin_sx + c_idx * cell
+                    c = (248, 250, 252) if (r_idx + c_idx) % 2 == 0 else (15, 23, 42)
+                    draw.rectangle([fx, fy, fx + cell, min(fy + cell, track_bottom)], fill=c)
+
+    def _draw_start_gantry(self, draw: ImageDraw.ImageDraw, elapsed_sec: float) -> None:
+        """
+        Рисует сверху реалистичное стартовое табло с 3 кругами:
+          • По очереди загораются 3 красных круга -> затем зелёный СТАРТ!
+          • После 3.5с плавно уезжает вверх за пределы кадра.
+        """
+        if elapsed_sec > 4.05:
+            return
+
+        # Плавный подъём табло вверх после старта
+        slide_offset = 0
+        if elapsed_sec > 3.50:
+            progress = (elapsed_sec - 3.50) / 0.55
+            slide_offset = -int(progress * 90)
+
+        box_w, box_h = 204, 62
+        bx0 = (self.WIDTH - box_w) // 2
+        by0 = self.HUD_HEIGHT + 12 + slide_offset
+        bx1 = bx0 + box_w
+        by1 = by0 + box_h
+
+        # Крепления табло к верху кадра
+        draw.rectangle([bx0 + 28, self.HUD_HEIGHT, bx0 + 36, by0 + 4], fill=(51, 65, 85))
+        draw.rectangle([bx1 - 36, self.HUD_HEIGHT, bx1 - 28, by0 + 4], fill=(51, 65, 85))
+
+        # Корпус табло
+        draw.rounded_rectangle(
+            [bx0, by0, bx1, by1],
+            radius=12,
+            fill=(15, 23, 42),
+            outline=(100, 116, 139),
+            width=2,
+        )
+
+        is_go = elapsed_sec >= self.GO_TIME
+        lit_reds = sum(1 for t_on in self.LIGHTS_ON_TIMES if elapsed_sec >= t_on)
+
+        # 3 больших круга-фонаря
+        cy = by0 + box_h // 2
+        radius = 18
+        for idx in range(3):
+            cx = bx0 + 42 + idx * 60
+            # Тёмное гнездо лампы
+            draw.ellipse([cx - radius - 3, cy - radius - 3, cx + radius + 3, cy + radius + 3], fill=(9, 13, 22))
+            if is_go:
+                # Яркий зелёный свет + блик
+                draw.ellipse([cx - radius, cy - radius, cx + radius, cy + radius], fill=(34, 197, 94), outline=(187, 247, 208), width=2)
+                draw.ellipse([cx - 8, cy - 10, cx + 2, cy - 2], fill=(220, 252, 231))
+            elif idx < lit_reds:
+                # Яркий красный свет + блик
+                draw.ellipse([cx - radius, cy - radius, cx + radius, cy + radius], fill=(239, 68, 68), outline=(254, 202, 202), width=2)
+                draw.ellipse([cx - 8, cy - 10, cx + 2, cy - 2], fill=(254, 226, 226))
+            else:
+                # Погашенная лампа
+                draw.ellipse([cx - radius, cy - radius, cx + radius, cy + radius], fill=(55, 24, 28), outline=(71, 85, 105), width=1)
+
+        # Подпись СТАРТ! под табло сразу при зелёном сигнале
+        if is_go and elapsed_sec < 3.65:
+            go_txt = "СТАРТ!"
+            gb = draw.textbbox((0, 0), go_txt, font=self.font_title)
+            gw, gh = gb[2] - gb[0], gb[3] - gb[1]
+            gx = (self.WIDTH - gw) // 2
+            gy = by1 + 8
+            draw.rounded_rectangle([gx - 14, gy - 4, gx + gw + 14, gy + gh + 8], radius=8, fill=(15, 23, 42), outline=(34, 197, 94), width=2)
+            draw.text((gx, gy), go_txt, fill=(74, 222, 128), font=self.font_title)
 
     def _draw_car(
         self,
         draw: ImageDraw.ImageDraw,
-        nose_x: float,
+        screen_nose_x: float,
         center_y: int,
         car_number: int,
         label: str,
         is_boosting: bool,
         frame_idx: int,
     ) -> None:
-        """Рисует детализированный гоночный болид с колёсами, спойлером, номером и подписью."""
+        """Рисует компактный детализированный болид и подпись участника в координатах экрана."""
+        if screen_nose_x < -140 or screen_nose_x > self.WIDTH + 160:
+            return
+
         color = self.CAR_PALETTE[car_number - 1]
         dark_color = tuple(max(0, c - 65) for c in color)
         light_color = tuple(min(255, c + 65) for c in color)
 
-        x1 = int(nose_x)
+        x1 = int(screen_nose_x)
         x0 = x1 - self.CAR_W
         y0 = center_y - self.CAR_H // 2
         y1 = center_y + self.CAR_H // 2
 
-        # Турбо-пламя из выхлопа при ускорении
+        # Пламя турбо-ускорения
         if is_boosting:
-            flame_len = 16 + (frame_idx % 4) * 5
-            draw.polygon(
-                [(x0, center_y - 6), (x0 - flame_len, center_y), (x0, center_y + 6)],
-                fill=(251, 146, 60),
-            )
-            draw.polygon(
-                [(x0, center_y - 3), (x0 - flame_len // 2, center_y), (x0, center_y + 3)],
-                fill=(254, 240, 138),
-            )
+            flame_len = 13 + (frame_idx % 3) * 5
+            draw.polygon([(x0, center_y - 4), (x0 - flame_len, center_y), (x0, center_y + 4)], fill=(251, 146, 60))
+            draw.polygon([(x0, center_y - 2), (x0 - flame_len // 2, center_y), (x0, center_y + 2)], fill=(254, 240, 138))
 
-        # Тень под болидом
-        draw.rounded_rectangle([x0 + 3, y0 + 5, x1 + 2, y1 + 4], radius=9, fill=(10, 14, 22))
+        # Тень + колёса
+        draw.rounded_rectangle([x0 + 2, y0 + 3, x1 + 2, y1 + 3], radius=6, fill=(10, 14, 22))
+        wcol = (15, 18, 25)
+        draw.rectangle([x0 + 6, y0 - 3, x0 + 16, y0 + 2], fill=wcol)
+        draw.rectangle([x0 + 6, y1 - 2, x0 + 16, y1 + 3], fill=wcol)
+        draw.rectangle([x1 - 16, y0 - 3, x1 - 6, y0 + 2], fill=wcol)
+        draw.rectangle([x1 - 16, y1 - 2, x1 - 6, y1 + 3], fill=wcol)
 
-        # 4 колеса
-        wheel_col = (15, 18, 25)
-        draw.rounded_rectangle([x0 + 7, y0 - 4, x0 + 21, y0 + 4], radius=2, fill=wheel_col)
-        draw.rounded_rectangle([x0 + 7, y1 - 4, x0 + 21, y1 + 4], radius=2, fill=wheel_col)
-        draw.rounded_rectangle([x1 - 21, y0 - 4, x1 - 7, y0 + 4], radius=2, fill=wheel_col)
-        draw.rounded_rectangle([x1 - 21, y1 - 4, x1 - 7, y1 + 4], radius=2, fill=wheel_col)
+        # Спойлер + корпус + полоса + кабина + фары
+        draw.rectangle([x0 - 2, y0 + 1, x0 + 4, y1 - 1], fill=dark_color)
+        draw.rounded_rectangle([x0 + 2, y0 + 1, x1, y1 - 1], radius=7, fill=color, outline=light_color, width=1)
+        draw.rectangle([x0 + 8, center_y - 1, x1 - 5, center_y + 1], fill=light_color)
+        draw.rounded_rectangle([x0 + 22, y0 + 4, x1 - 10, y1 - 4], radius=4, fill=(15, 23, 42))
+        draw.ellipse([x1 - 4, y0 + 3, x1, y0 + 7], fill=(254, 249, 195))
+        draw.ellipse([x1 - 4, y1 - 7, x1, y1 - 3], fill=(254, 249, 195))
 
-        # Задний спойлер
-        draw.rounded_rectangle([x0 - 3, y0 + 2, x0 + 6, y1 - 2], radius=2, fill=dark_color)
-
-        # Основной корпус болида
-        draw.rounded_rectangle([x0 + 3, y0 + 2, x1, y1 - 2], radius=10, fill=color, outline=light_color, width=1)
-
-        # Гоночная полоса по центру
-        draw.rectangle([x0 + 10, center_y - 2, x1 - 6, center_y + 2], fill=light_color)
-
-        # Кабина / лобовое стекло
-        draw.rounded_rectangle([x0 + 28, y0 + 7, x1 - 14, y1 - 7], radius=5, fill=(15, 23, 42))
-
-        # Фары спереди
-        draw.ellipse([x1 - 5, y0 + 5, x1, y0 + 10], fill=(254, 249, 195))
-        draw.ellipse([x1 - 5, y1 - 10, x1, y1 - 5], fill=(254, 249, 195))
-
-        # Номер на крыше
+        # Номер болида на крыше
         num_s = str(car_number)
         nb = draw.textbbox((0, 0), num_s, font=self.font_bold_sm)
         nw, nh = nb[2] - nb[0], nb[3] - nb[1]
         num_col = (15, 23, 42) if car_number in (4, 9, 10) else (255, 255, 255)
-        draw.text((x0 + 17 - nw // 2, center_y - nh // 2 - 2), num_s, fill=num_col, font=self.font_bold_sm)
+        draw.text((x0 + 13 - nw // 2, center_y - nh // 2 - 2), num_s, fill=num_col, font=self.font_bold_sm)
 
-        # Плашка с @username позади машины (или спереди у самого старта, чтобы не вылезала за край)
-        tag = label[:16]
+        # Плашка с @username (ставим слева от машины, а у самого старта — справа)
+        tag = label[:15]
         tb = draw.textbbox((0, 0), tag, font=self.font_bold_sm)
         tw, th = tb[2] - tb[0], tb[3] - tb[1]
-        pad_x = 7
+        pad_x = 5
 
-        if x0 - tw - pad_x * 2 - 10 >= self.START_X - 18:
-            # Ставим плашку слева (позади машины)
-            bx1 = x0 - 10
+        if x0 - tw - pad_x * 2 - 8 >= 6:
+            bx1 = x0 - 8
             bx0 = bx1 - tw - pad_x * 2
         else:
-            # На самом старте ставим справа (перед носом машины)
-            bx0 = x1 + 10
+            bx0 = x1 + 8
             bx1 = bx0 + tw + pad_x * 2
 
-        by0 = center_y - th // 2 - 4
-        by1 = center_y + th // 2 + 4
-        draw.rounded_rectangle([bx0, by0, bx1, by1], radius=6, fill=(15, 23, 42), outline=color, width=1)
-        draw.text((bx0 + pad_x, by0 + 2), tag, fill=(248, 250, 252), font=self.font_bold_sm)
+        by0 = center_y - th // 2 - 3
+        by1 = center_y + th // 2 + 3
+        draw.rounded_rectangle([bx0, by0, bx1, by1], radius=5, fill=(15, 23, 42), outline=color, width=1)
+        draw.text((bx0 + pad_x, by0 + 1), tag, fill=(248, 250, 252), font=self.font_bold_sm)
 
     def generate_video(
         self,
@@ -893,14 +1189,17 @@ class RaceVideoGenerator:
         output_path: str,
     ) -> List[RacerEntry]:
         """
-        Рендерит 15-секундный MP4-ролик гонки напрямую в ffmpeg через pipe.
+        Рендерит компактный 15-секундный MP4 со звуком, стартовым светофором и follow-камерой.
         Возвращает итоговый рейтинг участников (1-е место ... последнее место).
         """
         total_frames = RACE_DURATION_SEC * RACE_FPS
-        racers_by_car = {r.car_number: r for r in racers}
-        bg = self._build_track_background(racers_by_car)
+        positions, boosts, ranking, winner_finish_sec = self._simulate_race(racers, total_frames)
 
-        positions, boosts, ranking = self._simulate_race(racers, total_frames)
+        # Генерируем временный WAV со звуками старта, газа и финиша
+        tmp_wav = tempfile.NamedTemporaryFile(suffix=".wav", delete=False)
+        wav_path = tmp_wav.name
+        tmp_wav.close()
+        self._synthesize_race_audio(wav_path, racers, positions, boosts, winner_finish_sec)
 
         track_top = self.HUD_HEIGHT + self.CURB_HEIGHT
         track_bottom = self.HEIGHT - self.CURB_HEIGHT
@@ -917,11 +1216,14 @@ class RaceVideoGenerator:
             "-pix_fmt", "rgb24",
             "-r", str(RACE_FPS),
             "-i", "-",
-            "-an",                         # Без звука -> Telegram крутит как GIF!
-            "-vcodec", "libx264",
+            "-i", wav_path,
+            "-c:v", "libx264",
             "-pix_fmt", "yuv420p",
             "-preset", "fast",
-            "-crf", "23",
+            "-crf", "24",
+            "-c:a", "aac",
+            "-b:a", "96k",
+            "-shortest",
             "-movflags", "+faststart",
             output_path,
         ]
@@ -929,55 +1231,47 @@ class RaceVideoGenerator:
         proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=subprocess.PIPE)
         assert proc.stdin is not None and proc.stderr is not None
 
-        # Конфетти для финишного кадра (последние ~1.2 сек)
         confetti = [
             (
-                random.randint(120, self.WIDTH - 120),
-                random.randint(90, self.HEIGHT - 90),
+                random.randint(60, self.WIDTH - 60),
+                random.randint(60, self.HEIGHT - 60),
                 random.choice(self.CAR_PALETTE),
-                random.randint(5, 10),
+                random.randint(4, 8),
             )
-            for _ in range(55)
+            for _ in range(45)
         ]
 
-        podium_start_frame = int(total_frames * 0.91)
+        podium_start_frame = int((winner_finish_sec + 0.40) * RACE_FPS)
+        max_cam_x = max(0.0, self.WORLD_FINISH_X + 145.0 - self.WIDTH)
+        cam_x = 0.0
 
         try:
             for f in range(total_frames):
-                frame = bg.copy()
+                elapsed_sec = f / float(RACE_FPS)
+                leader = max(racers, key=lambda r: positions[r.car_number][f])
+                leader_x = positions[leader.car_number][f]
+
+                # Плавная follow-камера за лидером (во время светофора стоит на старте)
+                if elapsed_sec < self.GO_TIME:
+                    target_cam_x = 0.0
+                else:
+                    target_cam_x = max(0.0, min(max_cam_x, leader_x - self.WIDTH * 0.72))
+                cam_x += (target_cam_x - cam_x) * 0.14
+
+                frame = Image.new("RGB", (self.WIDTH, self.HEIGHT), (15, 23, 42))
                 draw = ImageDraw.Draw(frame)
 
-                # Определяем текущего лидера в этом кадре
-                leader = max(racers, key=lambda r: positions[r.car_number][f])
-                elapsed_sec = f / float(RACE_FPS)
+                # 1. Бегущая трасса
+                self._draw_scrolling_track(draw, cam_x)
 
-                # Верхняя панель HUD
-                draw.rectangle([0, 0, self.WIDTH, self.HUD_HEIGHT], fill=(15, 23, 42))
-                draw.text((20, 18), f"ГОНКА #{race_id}", fill=(248, 250, 252), font=self.font_bold_lg)
-
-                timer_txt = f"{elapsed_sec:05.2f}s / {RACE_DURATION_SEC:02d}.00s"
-                draw.text((230, 20), timer_txt, fill=(148, 163, 184), font=self.font_bold_md)
-
-                lead_col = self.CAR_PALETTE[leader.car_number - 1]
-                lead_txt = f"ЛИДЕР: #{leader.car_number} {leader.display_handle}"
-                lb = draw.textbbox((0, 0), lead_txt, font=self.font_bold_md)
-                lw = lb[2] - lb[0]
-                draw.rounded_rectangle(
-                    [self.WIDTH - lw - 42, 14, self.WIDTH - 16, 50],
-                    radius=10,
-                    fill=(30, 41, 59),
-                    outline=lead_col,
-                    width=2,
-                )
-                draw.text((self.WIDTH - lw - 29, 21), lead_txt, fill=(248, 250, 252), font=self.font_bold_md)
-
-                # Рисуем все машины
+                # 2. Машины (в экранных координатах world_x - cam_x)
                 for r in racers:
                     lane_idx = r.car_number - 1
                     cy = int(track_top + (lane_idx + 0.5) * lane_h)
+                    sx = positions[r.car_number][f] - cam_x
                     self._draw_car(
                         draw=draw,
-                        nose_x=positions[r.car_number][f],
+                        screen_nose_x=sx,
                         center_y=cy,
                         car_number=r.car_number,
                         label=r.display_handle,
@@ -985,18 +1279,50 @@ class RaceVideoGenerator:
                         frame_idx=f,
                     )
 
-                # Финальный баннер подиума в конце гонки
+                # 3. Стартовое табло сверху (3 красных круга -> зелёный СТАРТ!)
+                self._draw_start_gantry(draw, elapsed_sec)
+
+                # 4. Компактная верхняя панель HUD + мини-карта прогресса
+                draw.rectangle([0, 0, self.WIDTH, self.HUD_HEIGHT], fill=(15, 23, 42))
+                draw.text((12, 8), f"ГОНКА #{race_id}", fill=(248, 250, 252), font=self.font_bold_lg)
+                race_clock = max(0.0, elapsed_sec - self.GO_TIME)
+                draw.text((135, 11), f"{race_clock:04.1f}с", fill=(148, 163, 184), font=self.font_bold_md)
+
+                lead_col = self.CAR_PALETTE[leader.car_number - 1]
+                lead_txt = f"ЛИДЕР: #{leader.car_number} {leader.display_handle}"
+                lb = draw.textbbox((0, 0), lead_txt, font=self.font_bold_md)
+                lw = lb[2] - lb[0]
+                draw.rounded_rectangle(
+                    [self.WIDTH - lw - 26, 6, self.WIDTH - 10, 30],
+                    radius=7,
+                    fill=(30, 41, 59),
+                    outline=lead_col,
+                    width=2,
+                )
+                draw.text((self.WIDTH - lw - 18, 10), lead_txt, fill=(248, 250, 252), font=self.font_bold_md)
+
+                # Мини-радар всей дистанции (полоска снизу HUD)
+                bar_x0, bar_x1, bar_y = 12, self.WIDTH - 12, 39
+                draw.rounded_rectangle([bar_x0, bar_y - 3, bar_x1, bar_y + 3], radius=3, fill=(30, 41, 59))
+                span = self.WORLD_FINISH_X - self.WORLD_START_X
+                for r in racers:
+                    prog = max(0.0, min(1.0, (positions[r.car_number][f] - self.WORLD_START_X) / span))
+                    dx = int(bar_x0 + prog * (bar_x1 - bar_x0))
+                    cc = self.CAR_PALETTE[r.car_number - 1]
+                    draw.ellipse([dx - 4, bar_y - 4, dx + 4, bar_y + 4], fill=cc)
+
+                # 5. Финишный баннер подиума
                 if f >= podium_start_frame:
                     for cx, cy_c, ccol, csz in confetti:
-                        cy_anim = (cy_c + (f - podium_start_frame) * 4) % self.HEIGHT
+                        cy_anim = (cy_c + (f - podium_start_frame) * 3) % self.HEIGHT
                         draw.rectangle([cx, cy_anim, cx + csz, cy_anim + csz], fill=ccol)
 
-                    box_w, box_h = 560, 230
+                    box_w, box_h = 410, 178
                     bx0 = (self.WIDTH - box_w) // 2
-                    by0 = (self.HEIGHT - box_h) // 2
+                    by0 = (self.HEIGHT - box_h) // 2 + 10
                     draw.rounded_rectangle(
                         [bx0, by0, bx0 + box_w, by0 + box_h],
-                        radius=20,
+                        radius=14,
                         fill=(15, 23, 42),
                         outline=(56, 189, 248),
                         width=3,
@@ -1004,22 +1330,22 @@ class RaceVideoGenerator:
                     head = f"ФИНИШ ГОНКИ #{race_id}!"
                     hb = draw.textbbox((0, 0), head, font=self.font_title)
                     draw.text(
-                        (bx0 + (box_w - (hb[2] - hb[0])) // 2, by0 + 20),
+                        (bx0 + (box_w - (hb[2] - hb[0])) // 2, by0 + 14),
                         head,
                         fill=(250, 204, 21),
                         font=self.font_title,
                     )
 
                     medals = [
-                        ("1 МЕСТО", (250, 204, 21)),
-                        ("2 МЕСТО", (203, 213, 225)),
-                        ("3 МЕСТО", (251, 146, 60)),
+                        ("1 МЕСТО:", (250, 204, 21)),
+                        ("2 МЕСТО:", (203, 213, 225)),
+                        ("3 МЕСТО:", (251, 146, 60)),
                     ]
                     for idx, (m_label, m_col) in enumerate(medals):
                         if idx < len(ranking):
                             w = ranking[idx]
-                            line = f"{m_label}:  #{w.car_number}  {w.display_handle}"
-                            draw.text((bx0 + 48, by0 + 82 + idx * 44), line, fill=m_col, font=self.font_bold_lg)
+                            line = f"{m_label}  #{w.car_number}  {w.display_handle}"
+                            draw.text((bx0 + 34, by0 + 62 + idx * 34), line, fill=m_col, font=self.font_bold_lg)
 
                 proc.stdin.write(frame.tobytes())
 
@@ -1031,6 +1357,12 @@ class RaceVideoGenerator:
         except Exception:
             proc.kill()
             raise
+        finally:
+            if os.path.exists(wav_path):
+                try:
+                    os.remove(wav_path)
+                except OSError:
+                    pass
 
         return ranking
 
@@ -1066,15 +1398,29 @@ def sanitize_md_cell(text: str) -> str:
 
 
 def minutes_until_close() -> int:
-    """Сколько минут осталось до закрытия ставок текущего часа (XX:55)."""
-    now = datetime.now()
+    """Сколько минут осталось до закрытия ставок текущего часа по МСК (XX:55 МСК)."""
+    now = now_msk()
     if now.minute < BET_CLOSE_MINUTE:
         return BET_CLOSE_MINUTE - now.minute
     return 0
 
 
-def build_channel_bet_button(race_id: int) -> List[List[Dict[str, Any]]]:
-    """Синяя кнопка (style='primary') для канала @cars_race_1 -> переход в бота."""
+def build_channel_bet_button_row(race_id: int) -> Dict[str, Any]:
+    """Синяя капсульная кнопка ВНУТРИ сообщения в канале @cars_race_1 -> переход в бота."""
+    return rich_button_row(
+        [
+            rich_btn(
+                text="🏎 Поставить на машину (15–50 ⭐)",
+                url=f"https://t.me/{BOT_USERNAME}?start=bet_{race_id}",
+                style="primary",
+            )
+        ],
+        align="center",
+    )
+
+
+def build_channel_bet_fallback_kb(race_id: int) -> List[List[Dict[str, Any]]]:
+    """Резервная кнопка под сообщением (на случай недоступности sendRichMessage)."""
     return [
         [
             {
@@ -1141,74 +1487,38 @@ async def distribute_race_prizes(
     ranking: List[RacerEntry],
     is_test_race: bool = False,
 ) -> Dict[int, str]:
-    """
-    Рассчитывает призовой фонд (80% банка: 50% / 30% / 20% топ-3),
-    автоматически выдаёт подарки (sendGift) реальным игрокам и зачисляет сдачу в копилку.
-    Возвращает словарь {car_number: текст_приза_для_таблицы}.
-    """
-    total_pool = sum(r.stars for r in ranking)
-    prize_pool = int(total_pool * (1.0 - COMMISSION_RATE))
-
-    placements_to_save: List[Tuple[int, int, int]] = []
-    prize_labels: Dict[int, str] = {}
-
-    for idx, racer in enumerate(ranking):
-        place = idx + 1
-        if place <= 3 and prize_pool > 0:
-            share_stars = int(prize_pool * PRIZE_SHARES[place - 1])
-        else:
-            share_stars = 0
-
-        placements_to_save.append((racer.car_number, place, share_stars))
-
-        if share_stars <= 0:
-            prize_labels[racer.car_number] = "—"
-            continue
-
-        # Для тестовых ботов-пустышек реальные подарки не отправляем
-        if racer.is_dummy or is_test_race and racer.is_dummy:
-            prize_labels[racer.car_number] = f"🎁 {share_stars} ⭐ (тест)"
-            continue
-
-        caption = f"🏆 {place} место в Гонке #{race_id} (@cars_race_1)!"
-        gifts_sent, spent, remainder = await send_gifts_for_amount(
-            user_id=racer.user_id,
-            target_stars=share_stars,
-            gift_caption=caption,
-        )
-
-        # Зачисляем остаток (сдачу < 15⭐ или резерв) в копилку победителя
-        await db.add_piggy_balance(
-            user_id=racer.user_id,
-            stars=remainder,
-            won=True,
-            gifts=gifts_sent,
-        )
-
-        # Красивое описание приза для таблицы
-        if gifts_sent > 0 and remainder > 0:
-            prize_labels[racer.car_number] = f"🎁 {gifts_sent} под. (+{remainder}⭐)"
-        elif gifts_sent > 0:
-            prize_labels[racer.car_number] = f"🎁 {gifts_sent} под. ({spent}⭐)"
-        else:
-            prize_labels[racer.car_number] = f"🐷 +{remainder} ⭐ в копилку"
-
-        # Личное уведомление победителю
+        # Личное уведомление победителю (с кнопкой внутри сообщения)
         try:
-            dm_text = (
+            dm_blocks = [
+                rich_p(rich_text_bold(f"🏆 Поздравляем! Вы заняли {place} место в Гонке #{race_id}!")),
+                rich_table(
+                    headers=["Показатель", "Значение"],
+                    rows=[
+                        ["Машина", f"#{racer.car_number}"],
+                        ["Ваш выигрыш", f"{share_stars} ⭐"],
+                        ["Подарки Telegram", f"{gifts_sent} шт. ({spent} ⭐)"],
+                        ["В копилку", f"+{remainder} ⭐"],
+                    ],
+                    compact=True,
+                ),
+                rich_p(rich_text_italic("Накопите 15 ⭐ в копилке, чтобы обменять их на дополнительный подарок!")),
+                rich_button_row(
+                    [rich_btn("🐷 Открыть копилку", callback_data="open_piggy", style="success")],
+                    align="center",
+                ),
+            ]
+            dm_html = (
                 f"🏆 <b>Поздравляем! Вы заняли {place} место в Гонке #{race_id}!</b>\n\n"
                 f"🏎 Ваша машина: <b>#{racer.car_number}</b>\n"
                 f"💰 Ваш выигрыш: <b>{share_stars} ⭐</b>\n"
                 f"🎁 Отправлено подарков Telegram: <b>{gifts_sent} шт.</b> (на {spent} ⭐)\n"
-                f"🐷 В копилку зачислено: <b>+{remainder} ⭐</b>\n\n"
-                f"<i>Накопите 15 ⭐ в копилке, чтобы обменять их на дополнительный подарок через /piggy!</i>"
+                f"🐷 В копилку зачислено: <b>+{remainder} ⭐</b>"
             )
-            await raw_api.send_styled_message(
+            await raw_api.send_rich_blocks(
                 chat_id=racer.user_id,
-                text=dm_text,
-                inline_keyboard=[
-                    [{"text": "🐷 Открыть копилку", "callback_data": "open_piggy", "style": "success"}]
-                ],
+                blocks=dm_blocks,
+                fallback_html=dm_html,
+                fallback_keyboard=[[{"text": "🐷 Открыть копилку", "callback_data": "open_piggy", "style": "success"}]],
             )
         except Exception as exc:
             logger.warning(f"Не удалось уведомить победителя {racer.user_id}: {exc}")
@@ -1219,56 +1529,69 @@ async def distribute_race_prizes(
 
 
 # ==============================================================================
-# 10. ПУБЛИКАЦИЯ В КАНАЛ @cars_race_1 (АНОНС, ГИФКА, НАТИВНАЯ ТАБЛИЦА)
+# 10. ПУБЛИКАЦИЯ В КАНАЛ @cars_race_1 (АНОНС, ВИДЕО СО ЗВУКОМ, ТАБЛИЦА + КНОПКА ВНУТРИ)
 # ==============================================================================
 async def announce_open_race(race_id: int) -> None:
-    """Публикует в @cars_race_1 пост об открытии ставок с синей кнопкой."""
-    close_at = f"{datetime.now().hour:02d}:{BET_CLOSE_MINUTE:02d}"
-    text = (
+    """Публикует в @cars_race_1 Rich-пост об открытии ставок с таблицей и кнопкой ВНУТРИ сообщения."""
+    now = now_msk()
+    next_hour = (now.hour + 1) % 24
+    close_at = f"{now.hour:02d}:{BET_CLOSE_MINUTE:02d} МСК"
+    start_at = f"{next_hour:02d}:00 МСК"
+
+    blocks = [
+        rich_p(rich_text_bold(f"🏁 ОТКРЫТ НАБОР НА ГОНКУ #{race_id}!")),
+        rich_table(
+            headers=["Параметр", "Условия заезда"],
+            rows=[
+                ["Машины", f"{MAX_CARS} слотов (1 машина = 1 игрок)"],
+                ["Ставка", f"любая сумма от {MIN_BET} до {MAX_BET} ⭐"],
+                ["Призовой фонд", "80% банка подарками (50% / 30% / 20%)"],
+                ["Закрытие ставок", close_at],
+                ["Старт гонки", start_at],
+            ],
+            compact=True,
+        ),
+        build_channel_bet_button_row(race_id),
+    ]
+
+    fallback_html = (
         f"🏁 <b>ОТКРЫТ НАБОР НА ГОНКУ #{race_id}!</b>\n\n"
-        f"🏎 На трассе <b>10 машин</b> — успей занять свободный номер!\n"
-        f"⭐ Ставка: любая сумма от <b>{MIN_BET} до {MAX_BET} Stars</b>.\n"
-        f"🏆 Призовой фонд (80% банка) делится между <b>ТОП-3</b> подарками Telegram:\n"
-        f"   🥇 1 место — <b>50%</b>\n"
-        f"   🥈 2 место — <b>30%</b>\n"
-        f"   🥉 3 место — <b>20%</b>\n\n"
-        f"⏱ Приём ставок до <b>{close_at}</b>, старт гонки — в начале следующего часа!"
+        f"🏎 На трассе <b>{MAX_CARS} машин</b> — успей занять свободный номер!\n"
+        f"⭐ Ставка: от <b>{MIN_BET} до {MAX_BET} Stars</b>.\n"
+        f"🏆 Топ-3 делят 80% банка подарками Telegram (50% / 30% / 20%).\n"
+        f"⏱ Приём ставок до <b>{close_at}</b>, старт — в <b>{start_at}</b>!"
     )
-    res = await raw_api.send_styled_message(
+
+    res = await raw_api.send_rich_blocks(
         chat_id=CHANNEL_ID,
-        text=text,
-        inline_keyboard=build_channel_bet_button(race_id),
+        blocks=blocks,
+        fallback_html=fallback_html,
+        fallback_keyboard=build_channel_bet_fallback_kb(race_id),
     )
     if res.get("ok"):
         await db.mark_race_announced(race_id)
-        logger.info(f"Анонс гонки #{race_id} опубликован в {CHANNEL_ID}.")
+        logger.info(f"Анонс гонки #{race_id} опубликован в {CHANNEL_ID} (по МСК).")
     else:
         logger.error(f"Не удалось опубликовать анонс в {CHANNEL_ID}. Проверьте, что бот — админ канала!")
 
 
-def build_results_markdown_and_fallback(
+def build_results_rich_blocks_and_fallback(
     race_id: int,
     ranking: List[RacerEntry],
     prize_labels: Dict[int, str],
     total_pool: int,
+    next_race_id: int,
     is_test: bool = False,
-) -> Tuple[str, str]:
+) -> Tuple[List[Dict[str, Any]], str]:
     """
     Формирует:
-      1) Markdown с нативной таблицей для sendRichMessage (как на скриншоте!)
-      2) Резервный HTML на случай, если API вернёт ошибку.
+      1) Rich-блоки (заголовок + нативная таблица с рамками + синяя кнопка ВНУТРИ сообщения!)
+      2) Резервный HTML на случай ошибки API.
     """
     title_prefix = "🧪 ТЕСТОВАЯ " if is_test else ""
     prize_pool = int(total_pool * (1.0 - COMMISSION_RATE))
 
-    md_lines = [
-        f"**🏁 {title_prefix}ГОНКА #{race_id} — ИТОГИ**",
-        f"Общий банк: **{total_pool} ⭐** | Призовой фонд: **{prize_pool} ⭐**",
-        "",
-        "| Место | Имя | Юзернейм | Приз |",
-        "| --- | --- | --- | --- |",
-    ]
-
+    table_rows: List[List[Any]] = []
     html_lines = [
         f"🏁 <b>{title_prefix}ГОНКА #{race_id} — ИТОГИ</b>",
         f"💰 Банк: <b>{total_pool} ⭐</b> | Призовой фонд: <b>{prize_pool} ⭐</b>\n",
@@ -1282,10 +1605,33 @@ def build_results_markdown_and_fallback(
         handle_cell = sanitize_md_cell(r.display_handle)
         prize_cell = sanitize_md_cell(prize_labels.get(r.car_number, "—"))
 
-        md_lines.append(f"| {place_str} | {name_cell} | {handle_cell} | {prize_cell} |")
+        table_rows.append([
+            rich_text_bold(place_str) if place <= 3 else place_str,
+            name_cell,
+            handle_cell,
+            prize_cell,
+        ])
         html_lines.append(f"{place_str}. <b>#{r.car_number}</b> {name_cell} ({handle_cell}) — {prize_cell}")
 
-    return "\n".join(md_lines), "\n".join(html_lines)
+    blocks = [
+        rich_p(rich_text_bold(f"🏁 {title_prefix}ГОНКА #{race_id} — ИТОГИ")),
+        rich_p(
+            "Общий банк: ",
+            rich_text_bold(f"{total_pool} ⭐"),
+            "  |  Призовой фонд: ",
+            rich_text_bold(f"{prize_pool} ⭐"),
+        ),
+        rich_table(
+            headers=["Место", "Имя", "Юзернейм", "Приз"],
+            rows=table_rows,
+            alignments=["center", "left", "left", "left"],
+            bordered=True,
+            compact=True,
+        ),
+        build_channel_bet_button_row(next_race_id),
+    ]
+
+    return blocks, "\n".join(html_lines)
 
 
 async def publish_race_and_finish(
@@ -1297,61 +1643,61 @@ async def publish_race_and_finish(
 ) -> None:
     """
     Публикует в канал:
-      1) 15-секундную гифку (MP4 без звука через sendAnimation)
-      2) Ждёт 15 секунд (чтобы зрители посмотрели заезд без спойлера)
-      3) Выдаёт подарки топ-3 и отправляет нативную таблицу через sendRichMessage
-         с синей кнопкой перехода в бота на следующий заезд.
+      1) Компактное 15-секундное видео СО ЗВУКОМ (send_video, чтобы в Telegram играли звуки!)
+      2) Ждёт 15 секунд (чтобы зрители посмотрели гонку без спойлера)
+      3) Выдаёт подарки топ-3 и отправляет нативную таблицу + синюю кнопку ВНУТРИ сообщения.
     """
     total_pool = sum(r.stars for r in ranking)
     prefix = "🧪 ТЕСТОВАЯ " if is_test else ""
 
-    # 1. Отправляем анимацию гонки в @cars_race_1
+    # 1. Отправляем компактное видео со звуком в @cars_race_1
     try:
         caption = (
             f"🏁 <b>{prefix}ГОНКА #{race_id} СТАРТОВАЛА!</b>\n"
-            f"🏎 Участников: <b>{len(ranking)}</b> | 💰 Банк: <b>{total_pool} ⭐</b>\n"
+            f"🔊 <i>Включите звук!</i> | 🏎 Машин: <b>{len(ranking)}</b> | 💰 Банк: <b>{total_pool} ⭐</b>\n"
             f"⏳ <i>Таблица результатов и выдача призов появятся через {RESULT_DELAY_SEC} секунд...</i>"
         )
-        await bot.send_animation(
+        await bot.send_video(
             chat_id=CHANNEL_ID,
-            animation=FSInputFile(video_path),
+            video=FSInputFile(video_path),
             caption=caption,
             width=RaceVideoGenerator.WIDTH,
             height=RaceVideoGenerator.HEIGHT,
             duration=RACE_DURATION_SEC,
+            supports_streaming=True,
         )
-        logger.info(f"Анимация гонки #{race_id} отправлена в {CHANNEL_ID}.")
+        logger.info(f"Видео гонки #{race_id} (со звуком) отправлено в {CHANNEL_ID}.")
     except Exception as exc:
-        logger.error(f"Ошибка отправки анимации в {CHANNEL_ID}: {exc}")
+        logger.error(f"Ошибка отправки видео в {CHANNEL_ID}: {exc}")
     finally:
-        # Удаляем временный видеофайл
         if os.path.exists(video_path):
             try:
                 os.remove(video_path)
             except OSError:
                 pass
 
-    # 2. Выдерживаем паузу 15 секунд, чтобы не спойлерить победителя
+    # 2. Выдерживаем паузу 15 секунд без спойлера
     await asyncio.sleep(RESULT_DELAY_SEC)
 
     # 3. Распределяем призы (sendGift + копилка)
     prize_labels = await distribute_race_prizes(race_id, ranking, is_test_race=is_test)
 
-    # 4. Отправляем нативную таблицу через sendRichMessage + синюю кнопку на новый заезд
-    md_table, fallback_html = build_results_markdown_and_fallback(
+    # 4. Отправляем нативную таблицу + кнопку ВНУТРИ пузыря сообщения
+    blocks, fallback_html = build_results_rich_blocks_and_fallback(
         race_id=race_id,
         ranking=ranking,
         prize_labels=prize_labels,
         total_pool=total_pool,
+        next_race_id=next_race_id,
         is_test=is_test,
     )
-    await raw_api.send_rich_message(
+    await raw_api.send_rich_blocks(
         chat_id=CHANNEL_ID,
-        markdown_text=md_table,
-        inline_keyboard=build_channel_bet_button(next_race_id),
+        blocks=blocks,
         fallback_html=fallback_html,
+        fallback_keyboard=build_channel_bet_fallback_kb(next_race_id),
     )
-    logger.info(f"Таблица результатов гонки #{race_id} опубликована в {CHANNEL_ID}.")
+    logger.info(f"Таблица результатов гонки #{race_id} с внутренней кнопкой опубликована в {CHANNEL_ID}.")
 
 
 async def cancel_race_with_refunds(race_id: int, racers: List[RacerEntry]) -> None:
@@ -1382,41 +1728,39 @@ async def cancel_race_with_refunds(race_id: int, racers: List[RacerEntry]) -> No
 
 
 # ==============================================================================
-# 11. ПОЧАСОВОЙ ПЛАНИРОВЩИК (XX:55 ЗАКРЫТИЕ + РЕНДЕР, XX:00 ПУБЛИКАЦИЯ)
+# 11. ПОЧАСОВОЙ ПЛАНИРОВЩИК ПО МСК (XX:55 МСК ЗАКРЫТИЕ + РЕНДЕР, XX:00 МСК СТАРТ)
 # ==============================================================================
 async def hourly_scheduler_loop() -> None:
     """
-    Фоновый планировщик, синхронизированный с системными часами:
-      • XX:55 — закрывает ставки текущего заезда:
+    Фоновый планировщик строго по московскому времени (UTC+3):
+      • XX:55 МСК — закрывает ставки текущего заезда:
           - если < 3 участников -> отменяет и возвращает Stars;
-          - если >= 3 участников -> рендерит 15-секундный ролик заранее.
-      • XX:00 — публикует готовый ролик, таблицу, выдаёт призы и открывает новый часовой заезд.
+          - если >= 3 участников -> заранее рендерит 15-секундное видео со звуком.
+      • XX:00 МСК — публикует видео, таблицу с кнопкой внутри, выдаёт призы и открывает новый заезд.
     """
-    logger.info("Почасовой планировщик запущен.")
+    logger.info(f"Почасовой планировщик запущен (текущее время МСК: {now_msk().strftime('%H:%M:%S')}).")
     last_published_hour_key: Optional[str] = None
 
     while True:
         try:
-            now = datetime.now()
+            now = now_msk()
             hour_key = now.strftime("%Y-%m-%d-%H")
 
             async with RACE_EXECUTION_LOCK:
                 race = await db.get_active_race()
 
-                # Если нет активного заезда (например, после отмены или первого запуска) — создаём
                 if race is None:
-                    # Не открываем пустой заезд в XX:55..XX:59, дожидаемся XX:00
                     if now.minute < BET_CLOSE_MINUTE:
                         race = await db.create_race()
                         await announce_open_race(race["id"])
 
                 elif race["status"] == "open":
-                    # Убеждаемся, что открытый заезд был анонсирован
                     if not race["announced"]:
                         await announce_open_race(race["id"])
 
-                    # Защита: не закрываем заезд, который был создан меньше 5 минут назад
                     created_dt = datetime.fromisoformat(race["created_at"])
+                    if created_dt.tzinfo is None:
+                        created_dt = created_dt.replace(tzinfo=MSK_TZ)
                     age_minutes = (now - created_dt).total_seconds() / 60.0
 
                     if now.minute >= BET_CLOSE_MINUTE and age_minutes >= 4.0:
@@ -1425,18 +1769,24 @@ async def hourly_scheduler_loop() -> None:
 
                         if len(racers) < MIN_PARTICIPANTS:
                             await cancel_race_with_refunds(race_id, racers)
-                            await raw_api.send_styled_message(
+                            await raw_api.send_rich_blocks(
                                 chat_id=CHANNEL_ID,
-                                text=(
+                                blocks=[
+                                    rich_p(rich_text_bold(f"⏳ Гонка #{race_id} перенесена на следующий час (МСК)")),
+                                    rich_p(
+                                        f"Набралось участников: {len(racers)}/{MIN_PARTICIPANTS}. "
+                                        "Все сделанные ставки автоматически возвращены в Telegram Stars!"
+                                    ),
+                                ],
+                                fallback_html=(
                                     f"⏳ <b>Гонка #{race_id} перенесена на следующий час</b>\n"
                                     f"Набралось участников: <b>{len(racers)}/{MIN_PARTICIPANTS}</b>.\n"
                                     f"Все сделанные ставки автоматически возвращены в Telegram Stars!"
                                 ),
                             )
                         else:
-                            # Блокируем ставки и заранее рендерим 15-секундную гонку в отдельном потоке
                             await db.set_race_status(race_id, "locked")
-                            logger.info(f"Ставки на гонку #{race_id} закрыты ({len(racers)} уч.). Начинаю рендер...")
+                            logger.info(f"Ставки на гонку #{race_id} закрыты в {now.strftime('%H:%M')} МСК ({len(racers)} уч.). Рендер...")
 
                             tmp = tempfile.NamedTemporaryFile(suffix=".mp4", delete=False)
                             video_path = tmp.name
@@ -1449,10 +1799,9 @@ async def hourly_scheduler_loop() -> None:
                             PRERENDERED_STATE["video_path"] = video_path
                             PRERENDERED_STATE["ranking"] = ranking
                             PRERENDERED_STATE["racers"] = racers
-                            logger.info(f"Видео для гонки #{race_id} готово к публикации в XX:00!")
+                            logger.info(f"Видео для гонки #{race_id} готово к публикации в XX:00 МСК!")
 
                 elif race["status"] == "locked" and now.minute == 0 and last_published_hour_key != hour_key:
-                    # Ровно XX:00 — публикуем заезд и открываем следующий!
                     last_published_hour_key = hour_key
                     race_id = race["id"]
 
@@ -1495,28 +1844,54 @@ async def hourly_scheduler_loop() -> None:
 
 
 # ==============================================================================
-# 12. ИНТЕРФЕЙС ПОЛЬЗОВАТЕЛЯ В БОТЕ (СТАВКИ, МАШИНЫ, КОПИЛКА, ПРАВИЛА)
+# 12. ИНТЕРФЕЙС ПОЛЬЗОВАТЕЛЯ В БОТЕ (КНОПКИ ВНУТРИ СООБЩЕНИЯ + ТАБЛИЦЫ)
 # ==============================================================================
-async def build_main_menu_content(user_id: int) -> Tuple[str, List[List[Dict[str, Any]]]]:
-    """Формирует текст и сетку 10 машин для главного меню бота."""
+async def build_main_menu_content(
+    user_id: int,
+) -> Tuple[List[Dict[str, Any]], str, List[List[Dict[str, Any]]]]:
+    """
+    Формирует Rich-блоки (таблица статуса + кнопки выбора 10 машин ВНУТРИ сообщения),
+    а также резервные HTML + клавиатуру.
+    """
     race = await db.get_active_race()
     user = await db.get_user(user_id)
+    msk_str = now_msk().strftime("%H:%M МСК")
 
     if race is None:
-        text = (
+        blocks = [
+            rich_p(rich_text_bold("🏁 Car Race — Почасовые гонки на Telegram Stars!")),
+            rich_p("⏳ Новый заезд откроется ровно в начале следующего часа по МСК."),
+            rich_table(
+                headers=["Инфо", "Значение"],
+                rows=[
+                    ["Время (МСК)", msk_str],
+                    ["Канал", CHANNEL_ID],
+                    ["Ваша копилка", f"{user['piggy_balance']} ⭐"],
+                ],
+                compact=True,
+            ),
+            rich_button_row(
+                [
+                    rich_btn("🔄 Обновить", callback_data="refresh_menu", style="primary"),
+                    rich_btn(f"🐷 Копилка ({user['piggy_balance']}⭐)", callback_data="open_piggy"),
+                    rich_btn("📖 Правила", callback_data="open_rules"),
+                ]
+            ),
+        ]
+        fb_html = (
             "🏁 <b>Car Race — Почасовые гонки на Telegram Stars!</b>\n\n"
+            f"🕒 Сейчас: <b>{msk_str}</b>\n"
             "⏳ Новый заезд откроется в начале следующего часа.\n"
-            f"📢 Канал с гонками: {CHANNEL_ID}\n"
             f"🐷 Ваша копилка: <b>{user['piggy_balance']} ⭐</b>"
         )
-        kb = [
+        fb_kb = [
             [{"text": "🔄 Обновить", "callback_data": "refresh_menu", "style": "primary"}],
             [
                 {"text": f"🐷 Копилка ({user['piggy_balance']}⭐)", "callback_data": "open_piggy"},
                 {"text": "📖 Правила", "callback_data": "open_rules"},
             ],
         ]
-        return text, kb
+        return blocks, fb_html, fb_kb
 
     race_id = race["id"]
     bets = await db.get_race_bets(race_id)
@@ -1526,79 +1901,103 @@ async def build_main_menu_content(user_id: int) -> Tuple[str, List[List[Dict[str
     user_car = next((b.car_number for b in bets if b.user_id == user_id), None)
 
     if race["status"] == "locked":
-        status_line = "🔒 <b>Ставки закрыты!</b> Идёт подготовка к старту в начале часа."
+        status_str = "🔒 Закрыто (старт в XX:00 МСК)"
     else:
-        mins = minutes_until_close()
-        status_line = f"🟢 <b>Ставки открыты!</b> До закрытия: ~<b>{mins} мин.</b>"
+        status_str = f"🟢 Открыто (~{minutes_until_close()} мин до XX:{BET_CLOSE_MINUTE:02d} МСК)"
 
-    my_car_line = f"\n✅ <b>Ваша машина в этом заезде: #{user_car}</b>" if user_car else ""
+    info_rows: List[List[Any]] = [
+        ["Статус", status_str],
+        ["Участники", f"{len(bets)} / {MAX_CARS} (мин. {MIN_PARTICIPANTS})"],
+        ["Банк / Призы", f"{total_pool} ⭐ / {prize_pool} ⭐"],
+        ["Ваша копилка", f"{user['piggy_balance']} ⭐"],
+    ]
+    if user_car:
+        info_rows.append(["Ваша машина", rich_text_bold(f"#{user_car}")])
 
-    text = (
-        f"🏎 <b>ГОНКА #{race_id}</b> | {CHANNEL_ID}\n"
-        f"{status_line}\n\n"
-        f"👥 Участников: <b>{len(bets)}/{MAX_CARS}</b> (минимум {MIN_PARTICIPANTS})\n"
-        f"💰 Текущий банк: <b>{total_pool} ⭐</b> (в призы: <b>{prize_pool} ⭐</b>)\n"
-        f"🐷 Ваша копилка: <b>{user['piggy_balance']} ⭐</b>"
-        f"{my_car_line}\n\n"
-        f"👇 <b>Выберите свободную машину (ставка {MIN_BET}–{MAX_BET} ⭐):</b>"
-    )
+    blocks: List[Dict[str, Any]] = [
+        rich_p(rich_text_bold(f"🏎 ГОНКА #{race_id}"), f"  •  {msk_str}"),
+        rich_table(headers=["Показатель", "Значение"], rows=info_rows, compact=True),
+        rich_p(rich_text_bold(f"👇 Выберите свободную машину (ставка {MIN_BET}–{MAX_BET} ⭐):")),
+    ]
 
-    # Сетка 10 машин (по 2 в ряд)
-    kb: List[List[Dict[str, Any]]] = []
+    # 10 машин в 5 рядах кнопок ВНУТРИ сообщения (2 кнопки в ряду)
+    fb_kb: List[List[Dict[str, Any]]] = []
     for row_start in range(1, MAX_CARS + 1, 2):
-        row_btns = []
+        rich_row_btns: List[Dict[str, Any]] = []
+        fb_row_btns: List[Dict[str, Any]] = []
         for car_num in (row_start, row_start + 1):
             if car_num in bets_by_car:
                 b = bets_by_car[car_num]
-                short_name = b.display_handle[:11]
-                row_btns.append(
-                    {
-                        "text": f"🔴 #{car_num} {short_name} ({b.stars}⭐)",
-                        "callback_data": f"taken_{car_num}",
-                    }
-                )
+                short_name = b.display_handle[:10]
+                label = f"🔴 #{car_num} {short_name} ({b.stars}⭐)"
+                rich_row_btns.append(rich_btn(label, callback_data=f"taken_{car_num}"))
+                fb_row_btns.append({"text": label, "callback_data": f"taken_{car_num}"})
             else:
-                btn: Dict[str, Any] = {
-                    "text": f"🟢 Машина #{car_num}",
-                    "callback_data": f"pick_car_{race_id}_{car_num}",
-                }
-                if race["status"] == "open":
-                    btn["style"] = "primary"
-                row_btns.append(btn)
-        kb.append(row_btns)
+                label = f"🟢 Машина #{car_num}"
+                st = "primary" if race["status"] == "open" else None
+                rich_row_btns.append(rich_btn(label, callback_data=f"pick_car_{race_id}_{car_num}", style=st))
+                fb_btn: Dict[str, Any] = {"text": label, "callback_data": f"pick_car_{race_id}_{car_num}"}
+                if st:
+                    fb_btn["style"] = st
+                fb_row_btns.append(fb_btn)
+        blocks.append(rich_button_row(rich_row_btns, align="center"))
+        fb_kb.append(fb_row_btns)
 
-    # Нижний ряд навигации
-    kb.append(
+    # Нижний ряд навигации ВНУТРИ сообщения
+    blocks.append(
+        rich_button_row(
+            [
+                rich_btn(f"🐷 Копилка ({user['piggy_balance']}⭐)", callback_data="open_piggy", style="success"),
+                rich_btn("🔄 Обновить", callback_data="refresh_menu"),
+                rich_btn("📖 Правила", callback_data="open_rules"),
+            ],
+            align="center",
+        )
+    )
+    fb_kb.append(
         [
             {"text": f"🐷 Копилка ({user['piggy_balance']}⭐)", "callback_data": "open_piggy", "style": "success"},
             {"text": "🔄 Обновить", "callback_data": "refresh_menu"},
             {"text": "📖 Правила", "callback_data": "open_rules"},
         ]
     )
-    return text, kb
+
+    fb_html = (
+        f"🏎 <b>ГОНКА #{race_id}</b> | {msk_str}\n"
+        f"{status_str}\n"
+        f"👥 Участников: <b>{len(bets)}/{MAX_CARS}</b> | 💰 Банк: <b>{total_pool} ⭐</b>\n"
+        f"🐷 Копилка: <b>{user['piggy_balance']} ⭐</b>"
+    )
+    return blocks, fb_html, fb_kb
 
 
 @router.message(CommandStart())
 async def cmd_start(message: Message, command: CommandObject, state: FSMContext) -> None:
-    """Обработка /start (в том числе перехода по синей кнопке из канала)."""
+    """Обработка /start (в том числе перехода по кнопке из канала)."""
     await state.clear()
     u = message.from_user
     if u:
         await db.upsert_user(u.id, u.username or "", u.full_name or "")
-        text, kb = await build_main_menu_content(u.id)
-        await raw_api.send_styled_message(chat_id=message.chat.id, text=text, inline_keyboard=kb)
+        blocks, fb_html, fb_kb = await build_main_menu_content(u.id)
+        await raw_api.send_rich_blocks(
+            chat_id=message.chat.id,
+            blocks=blocks,
+            fallback_html=fb_html,
+            fallback_keyboard=fb_kb,
+        )
 
 
 @router.callback_query(F.data == "refresh_menu")
 async def cb_refresh_menu(callback: CallbackQuery, state: FSMContext) -> None:
     await state.clear()
-    text, kb = await build_main_menu_content(callback.from_user.id)
+    blocks, fb_html, fb_kb = await build_main_menu_content(callback.from_user.id)
     if callback.message:
-        await raw_api.edit_styled_message(
+        await raw_api.edit_rich_blocks(
             chat_id=callback.message.chat.id,
             message_id=callback.message.message_id,
-            text=text,
-            inline_keyboard=kb,
+            blocks=blocks,
+            fallback_html=fb_html,
+            fallback_keyboard=fb_kb,
         )
     await callback.answer("Обновлено!")
 
@@ -1637,26 +2036,48 @@ async def cb_pick_car(callback: CallbackQuery, state: FSMContext) -> None:
     await state.set_state(BetStates.waiting_amount)
     await state.update_data(race_id=race_id, car_number=car_num)
 
+    blocks = [
+        rich_p(rich_text_bold(f"🏎 Вы выбрали Машину #{car_num}"), f" (Гонка #{race_id})"),
+        rich_p(
+            "⭐ Введите любую сумму ставки числом от ",
+            rich_text_bold(f"{MIN_BET} до {MAX_BET}"),
+            " или нажмите быструю кнопку ниже:",
+        ),
+        rich_button_row(
+            [
+                rich_btn("⭐ 15", callback_data=f"quick_bet_{race_id}_{car_num}_15", style="primary"),
+                rich_btn("⭐ 25", callback_data=f"quick_bet_{race_id}_{car_num}_25", style="primary"),
+                rich_btn("⭐ 35", callback_data=f"quick_bet_{race_id}_{car_num}_35", style="primary"),
+                rich_btn("⭐ 50", callback_data=f"quick_bet_{race_id}_{car_num}_50", style="primary"),
+            ],
+            align="center",
+        ),
+        rich_button_row(
+            [rich_btn("⬅️ Назад к машинам", callback_data="refresh_menu", style="danger")],
+            align="center",
+        ),
+    ]
     prompt_text = (
         f"🏎 <b>Вы выбрали Машину #{car_num}</b> (Гонка #{race_id})\n\n"
         f"⭐ <b>Введите сумму ставки</b> числом от <b>{MIN_BET} до {MAX_BET}</b>\n"
         f"или нажмите быструю кнопку ниже:"
     )
-    kb = [
+    fb_kb = [
         [
             {"text": "⭐ 15", "callback_data": f"quick_bet_{race_id}_{car_num}_15", "style": "primary"},
             {"text": "⭐ 25", "callback_data": f"quick_bet_{race_id}_{car_num}_25", "style": "primary"},
             {"text": "⭐ 35", "callback_data": f"quick_bet_{race_id}_{car_num}_35", "style": "primary"},
             {"text": "⭐ 50", "callback_data": f"quick_bet_{race_id}_{car_num}_50", "style": "primary"},
         ],
-        [{"text": "⬅️ Назад к выбору машин", "callback_data": "refresh_menu", "style": "danger"}],
+        [{"text": "⬅️ Назад к машинам", "callback_data": "refresh_menu", "style": "danger"}],
     ]
     if callback.message:
-        await raw_api.edit_styled_message(
+        await raw_api.edit_rich_blocks(
             chat_id=callback.message.chat.id,
             message_id=callback.message.message_id,
-            text=prompt_text,
-            inline_keyboard=kb,
+            blocks=blocks,
+            fallback_html=prompt_text,
+            fallback_keyboard=fb_kb,
         )
     await callback.answer()
 
@@ -1794,17 +2215,39 @@ async def on_successful_payment(message: Message) -> None:
 
     bets = await db.get_race_bets(race_id)
     total_pool = sum(b.stars for b in bets)
-    await raw_api.send_styled_message(
-        chat_id=message.chat.id,
-        text=(
-            f"✅ <b>Ставка принята!</b>\n\n"
-            f"🏁 Гонка: <b>#{race_id}</b>\n"
-            f"🏎 Ваша машина: <b>#{car_num}</b> ({'@' + u.username if u.username else u.full_name})\n"
-            f"⭐ Ставка: <b>{stars} ⭐</b>\n"
-            f"💰 Общий банк заезда: <b>{total_pool} ⭐</b> ({len(bets)}/{MAX_CARS} машин)\n\n"
-            f"📺 Трансляция гонки выйдет в канале {CHANNEL_ID} в начале следующего часа. Удачи!"
+    handle = f"@{u.username}" if u.username else u.full_name
+    blocks = [
+        rich_p(rich_text_bold("✅ Ставка принята!")),
+        rich_table(
+            headers=["Детали", "Значение"],
+            rows=[
+                ["Гонка", f"#{race_id}"],
+                ["Ваша машина", f"#{car_num} ({handle})"],
+                ["Ставка", f"{stars} ⭐"],
+                ["Общий банк", f"{total_pool} ⭐ ({len(bets)}/{MAX_CARS} машин)"],
+            ],
+            compact=True,
         ),
-        inline_keyboard=[
+        rich_p(f"📺 Видео гонки со звуком выйдет в {CHANNEL_ID} ровно в начале следующего часа по МСК. Удачи!"),
+        rich_button_row(
+            [
+                rich_btn("📢 Перейти в канал", url="https://t.me/cars_race_1", style="primary"),
+                rich_btn("🏎 Статус заезда", callback_data="refresh_menu"),
+            ],
+            align="center",
+        ),
+    ]
+    fb_html = (
+        f"✅ <b>Ставка принята!</b>\n\n"
+        f"🏁 Гонка: <b>#{race_id}</b> | 🏎 Машина: <b>#{car_num}</b>\n"
+        f"⭐ Ставка: <b>{stars} ⭐</b> | 💰 Банк: <b>{total_pool} ⭐</b>\n"
+        f"📺 Старт в {CHANNEL_ID} в начале следующего часа по МСК!"
+    )
+    await raw_api.send_rich_blocks(
+        chat_id=message.chat.id,
+        blocks=blocks,
+        fallback_html=fb_html,
+        fallback_keyboard=[
             [
                 {"text": "📢 Перейти в канал", "url": "https://t.me/cars_race_1", "style": "primary"},
                 {"text": "🏎 Статус заезда", "callback_data": "refresh_menu"},
@@ -1815,43 +2258,72 @@ async def on_successful_payment(message: Message) -> None:
 
 
 # ==============================================================================
-# 14. КОПИЛКА (ОСТАТКИ < 15 ⭐) И ПРАВИЛА
+# 14. КОПИЛКА (ОСТАТКИ < 15 ⭐) И ПРАВИЛА (С КНОПКАМИ ВНУТРИ СООБЩЕНИЯ)
 # ==============================================================================
-async def render_piggy_menu(user_id: int) -> Tuple[str, List[List[Dict[str, Any]]]]:
+async def render_piggy_menu(
+    user_id: int,
+) -> Tuple[List[Dict[str, Any]], str, List[List[Dict[str, Any]]]]:
     user = await db.get_user(user_id)
     bal = user["piggy_balance"]
-    text = (
-        f"🐷 <b>Ваша копилка остатков</b>\n\n"
-        f"⭐ Баланс копилки: <b>{bal} ⭐</b>\n"
-        f"🏎 Всего ставок: <b>{user['total_bets']}</b>\n"
-        f"🏆 Попаданий в ТОП-3: <b>{user['total_wins']}</b>\n"
-        f"🎁 Получено подарков: <b>{user['gifts_received']}</b>\n\n"
-        f"<i>Сюда попадает сдача от выигрышей (меньше цены минимального подарка 15 ⭐). "
-        f"Как только накопится 15 ⭐ и больше — нажмите кнопку ниже, чтобы забрать подарок Telegram!</i>"
-    )
-    kb: List[List[Dict[str, Any]]] = []
+
+    blocks: List[Dict[str, Any]] = [
+        rich_p(rich_text_bold("🐷 Ваша копилка остатков")),
+        rich_table(
+            headers=["Статистика", "Значение"],
+            rows=[
+                ["Баланс копилки", rich_text_bold(f"{bal} ⭐")],
+                ["Всего ставок", str(user["total_bets"])],
+                ["Попаданий в ТОП-3", str(user["total_wins"])],
+                ["Получено подарков", str(user["gifts_received"])],
+            ],
+            compact=True,
+        ),
+        rich_p(
+            rich_text_italic(
+                "Сюда попадает сдача от выигрышей (< 15 ⭐). "
+                "Как только накопится 15 ⭐ и больше — заберите подарок Telegram!"
+            )
+        ),
+    ]
+    btn_row: List[Dict[str, Any]] = []
+    fb_kb: List[List[Dict[str, Any]]] = []
     if bal >= 15:
-        kb.append([{"text": f"🎁 Забрать подарок ({bal}⭐)", "callback_data": "claim_piggy", "style": "success"}])
-    kb.append([{"text": "⬅️ Вернуться к гонке", "callback_data": "refresh_menu", "style": "primary"}])
-    return text, kb
+        btn_row.append(rich_btn(f"🎁 Забрать подарок ({bal}⭐)", callback_data="claim_piggy", style="success"))
+        fb_kb.append([{"text": f"🎁 Забрать подарок ({bal}⭐)", "callback_data": "claim_piggy", "style": "success"}])
+    btn_row.append(rich_btn("⬅️ К гонке", callback_data="refresh_menu", style="primary"))
+    blocks.append(rich_button_row(btn_row, align="center"))
+    fb_kb.append([{"text": "⬅️ К гонке", "callback_data": "refresh_menu", "style": "primary"}])
+
+    fb_html = (
+        f"🐷 <b>Ваша копилка остатков</b>\n\n"
+        f"⭐ Баланс: <b>{bal} ⭐</b> | 🏎 Ставок: <b>{user['total_bets']}</b>\n"
+        f"🏆 ТОП-3: <b>{user['total_wins']}</b> | 🎁 Подарков: <b>{user['gifts_received']}</b>"
+    )
+    return blocks, fb_html, fb_kb
 
 
 @router.message(Command("piggy"))
 async def cmd_piggy(message: Message) -> None:
     if message.from_user:
-        text, kb = await render_piggy_menu(message.from_user.id)
-        await raw_api.send_styled_message(chat_id=message.chat.id, text=text, inline_keyboard=kb)
+        blocks, fb_html, fb_kb = await render_piggy_menu(message.from_user.id)
+        await raw_api.send_rich_blocks(
+            chat_id=message.chat.id,
+            blocks=blocks,
+            fallback_html=fb_html,
+            fallback_keyboard=fb_kb,
+        )
 
 
 @router.callback_query(F.data == "open_piggy")
 async def cb_open_piggy(callback: CallbackQuery) -> None:
-    text, kb = await render_piggy_menu(callback.from_user.id)
+    blocks, fb_html, fb_kb = await render_piggy_menu(callback.from_user.id)
     if callback.message:
-        await raw_api.edit_styled_message(
+        await raw_api.edit_rich_blocks(
             chat_id=callback.message.chat.id,
             message_id=callback.message.message_id,
-            text=text,
-            inline_keyboard=kb,
+            blocks=blocks,
+            fallback_html=fb_html,
+            fallback_keyboard=fb_kb,
         )
     await callback.answer()
 
@@ -1884,35 +2356,47 @@ async def cb_claim_piggy(callback: CallbackQuery) -> None:
         msg = "⚠️ Сейчас не удалось отправить подарок (возможно, временно недоступен баланс бота). Ваши звёзды сохранены в копилке!"
 
     if callback.message:
-        await raw_api.send_styled_message(
+        await raw_api.send_rich_blocks(
             chat_id=callback.message.chat.id,
-            text=msg,
-            inline_keyboard=[[{"text": "⬅️ В меню", "callback_data": "refresh_menu", "style": "primary"}]],
+            blocks=[
+                rich_p(msg.replace("<b>", "").replace("</b>", "")),
+                rich_button_row([rich_btn("⬅️ В меню", callback_data="refresh_menu", style="primary")]),
+            ],
+            fallback_html=msg,
+            fallback_keyboard=[[{"text": "⬅️ В меню", "callback_data": "refresh_menu", "style": "primary"}]],
         )
 
 
 @router.callback_query(F.data == "open_rules")
 async def cb_open_rules(callback: CallbackQuery) -> None:
-    text = (
+    blocks = [
+        rich_p(rich_text_bold(f"📖 Правила гонок {CHANNEL_ID}")),
+        rich_table(
+            headers=["Пункт", "Как это работает"],
+            rows=[
+                ["Расписание (МСК)", f"Каждый час: ставки до XX:{BET_CLOSE_MINUTE:02d} МСК, старт в XX:00 МСК"],
+                ["Участие", f"1 машина = 1 игрок (#1–#{MAX_CARS}), ставка {MIN_BET}–{MAX_BET} ⭐"],
+                ["Призы (80%)", "🥇 50% / 🥈 30% / 🥉 20% подарками Telegram + копилка для сдачи"],
+                ["Автовозврат", f"Если меньше {MIN_PARTICIPANTS} игроков — все Stars возвращаются автоматически"],
+            ],
+            compact=True,
+        ),
+        rich_button_row([rich_btn("⬅️ Назад к машинам", callback_data="refresh_menu", style="primary")]),
+    ]
+    fb_html = (
         f"📖 <b>Правила гонок {CHANNEL_ID}</b>\n\n"
-        f"1️⃣ <b>Заезд каждый час</b>: ставки открыты с XX:00 до XX:{BET_CLOSE_MINUTE:02d}, "
-        f"а ровно в XX:00 видео гонки выходит в канале.\n"
-        f"2️⃣ <b>1 машина = 1 игрок</b>: выбирай свободный номер от #1 до #10 и вводи любую ставку от {MIN_BET} до {MAX_BET} ⭐.\n"
-        f"3️⃣ <b>Честный рандом</b>: 15-секундная гонка с обгонами и турбо-ускорениями — побеждает тот, кто первым пересёк финиш.\n"
-        f"4️⃣ <b>Призы (80% от банка)</b>:\n"
-        f"   🥇 1 место — <b>50%</b> призового фонда\n"
-        f"   🥈 2 место — <b>30%</b> призового фонда\n"
-        f"   🥉 3 место — <b>20%</b> призового фонда\n"
-        f"   Призы автоматически прилетают <b>подарками Telegram</b>, а сдача (&lt; 15 ⭐) копится в вашей копилке.\n"
-        f"5️⃣ <b>Возврат</b>: если на заезд набралось меньше {MIN_PARTICIPANTS} игроков — все Stars возвращаются автоматически!"
+        f"• Заезд каждый час по <b>МСК</b> (ставки до XX:{BET_CLOSE_MINUTE:02d}, старт в XX:00).\n"
+        f"• 1 машина = 1 игрок, ставка от {MIN_BET} до {MAX_BET} ⭐.\n"
+        f"• 80% банка уходит ТОП-3 подарками Telegram (50% / 30% / 20%), остаток — в копилку.\n"
+        f"• При &lt;{MIN_PARTICIPANTS} игроках — автовозврат Stars."
     )
-    kb = [[{"text": "⬅️ Назад к машинам", "callback_data": "refresh_menu", "style": "primary"}]]
     if callback.message:
-        await raw_api.edit_styled_message(
+        await raw_api.edit_rich_blocks(
             chat_id=callback.message.chat.id,
             message_id=callback.message.message_id,
-            text=text,
-            inline_keyboard=kb,
+            blocks=blocks,
+            fallback_html=fb_html,
+            fallback_keyboard=[[{"text": "⬅️ Назад к машинам", "callback_data": "refresh_menu", "style": "primary"}]],
         )
     await callback.answer()
 
@@ -1936,13 +2420,14 @@ async def cmd_admin(message: Message) -> None:
 
     text = (
         f"🛠 <b>Админ-панель Car Race</b>\n\n"
+        f"🕒 Текущее время МСК: <b>{now_msk().strftime('%H:%M:%S')}</b>\n"
         f"📢 Канал: <b>{CHANNEL_ID}</b>\n"
         f"🏁 Активный заезд: <b>{active_info}</b> ({bets_now}/{MAX_CARS} машин)\n"
         f"✅ Завершено гонок: <b>{stats['finished_races']}</b>\n"
         f"👥 Игроков в базе: <b>{stats['users_count']}</b>\n"
         f"⭐ Оборот реальных ставок: <b>{stats['real_volume']} ⭐</b> ({stats['real_bets']} ставок)\n\n"
         f"<b>Команды администратора:</b>\n"
-        f"• /test_race — мгновенно запустить тестовую гонку (10 машин-ботов) в {CHANNEL_ID}\n"
+        f"• /test_race — мгновенно запустить тестовую гонку (видео со звуком + таблица) в {CHANNEL_ID}\n"
         f"• /force_race — досрочно запустить текущий реальный заезд\n"
         f"• /announce — повторно отправить пост о наборе в {CHANNEL_ID}"
     )
