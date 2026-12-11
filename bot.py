@@ -93,9 +93,10 @@ from aiogram.types import (
 # ==============================================================================
 # 3. КОНФИГУРАЦИЯ БОТА
 # ==============================================================================
-BOT_TOKEN: str = "8680588517:AAEKEmzjdduIf5C1QrKihi8m6rz8njQNp50"
-ADMIN_ID: int = 8968493605
-CHANNEL_ID: str = "@cars_race_1"
+BOT_TOKEN: str = "9272929767:AAE0NH3pZ212NYqHYAo0t05SqSVkiruspag"
+ADMIN_ID: int = 5341904332
+CHANNEL_ID: str = "@carracegames"
+CHANNEL_URL: str = f"https://t.me/{CHANNEL_ID.lstrip('@')}"
 
 # Параметры ставок и экономики
 MIN_BET: int = 15               # Минимальная ставка (Stars)
@@ -400,6 +401,13 @@ class TelegramRawAPI:
             payload["text"] = text[:128]
         return await self.call("sendGift", payload)
 
+    async def get_my_star_balance(self) -> Optional[int]:
+        """Запрашивает текущий реальный баланс Telegram Stars самого бота (getMyStarBalance)."""
+        res = await self.call("getMyStarBalance")
+        if res.get("ok"):
+            return int(res.get("result", {}).get("amount", 0))
+        return None
+
     async def refund_star_payment(self, user_id: int, charge_id: str) -> Dict[str, Any]:
         """Возвращает пользователю конкретный платёж в Telegram Stars."""
         return await self.call(
@@ -409,66 +417,59 @@ class TelegramRawAPI:
 
 
 # ==============================================================================
-# 6. БАЗА ДАННЫХ (SQLite / aiosqlite)
+# 6. БАЗА ДАННЫХ (SQLite + aiosqlite)
 # ==============================================================================
 class Database:
-    """Асинхронное хранилище заездов, ставок и копилок игроков."""
+    """Асинхронная обёртка над SQLite для хранения заездов, ставок и копилки игроков."""
 
     def __init__(self, path: str) -> None:
         self.path = path
 
     async def init(self) -> None:
-        """Создаёт все необходимые таблицы, если их ещё нет."""
-        async with aiosqlite.connect(self.path) as db:
-            await db.execute(
+        """Создаёт необходимые таблицы при первом запуске."""
+        async with aiosqlite.connect(self.path) as conn:
+            await conn.executescript(
                 """
+                CREATE TABLE IF NOT EXISTS users (
+                    user_id INTEGER PRIMARY KEY,
+                    username TEXT NOT NULL DEFAULT '',
+                    full_name TEXT NOT NULL DEFAULT '',
+                    piggy_balance INTEGER NOT NULL DEFAULT 0,
+                    total_bets INTEGER NOT NULL DEFAULT 0,
+                    total_wins INTEGER NOT NULL DEFAULT 0,
+                    gifts_received INTEGER NOT NULL DEFAULT 0
+                );
+
                 CREATE TABLE IF NOT EXISTS races (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    status TEXT NOT NULL,           -- open | locked | finished | cancelled
-                    created_at TEXT NOT NULL,
-                    finished_at TEXT,
-                    total_pool INTEGER DEFAULT 0,
-                    announced INTEGER DEFAULT 0
-                )
-                """
-            )
-            await db.execute(
-                """
+                    status TEXT NOT NULL DEFAULT 'open',
+                    announced INTEGER NOT NULL DEFAULT 0,
+                    total_pool INTEGER NOT NULL DEFAULT 0,
+                    created_at TEXT NOT NULL
+                );
+
                 CREATE TABLE IF NOT EXISTS bets (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     race_id INTEGER NOT NULL,
                     user_id INTEGER NOT NULL,
-                    username TEXT DEFAULT '',
-                    full_name TEXT DEFAULT '',
+                    username TEXT NOT NULL DEFAULT '',
+                    full_name TEXT NOT NULL DEFAULT '',
                     car_number INTEGER NOT NULL,
                     stars INTEGER NOT NULL,
-                    charge_id TEXT DEFAULT '',
+                    charge_id TEXT NOT NULL DEFAULT '',
+                    is_dummy INTEGER NOT NULL DEFAULT 0,
                     place INTEGER,
-                    prize_stars INTEGER DEFAULT 0,
-                    is_dummy INTEGER DEFAULT 0,
-                    created_at TEXT NOT NULL,
-                    UNIQUE(race_id, car_number)
-                )
+                    prize_stars INTEGER NOT NULL DEFAULT 0,
+                    UNIQUE(race_id, car_number),
+                    UNIQUE(race_id, user_id)
+                );
                 """
             )
-            await db.execute(
-                """
-                CREATE TABLE IF NOT EXISTS users (
-                    user_id INTEGER PRIMARY KEY,
-                    username TEXT DEFAULT '',
-                    full_name TEXT DEFAULT '',
-                    piggy_balance INTEGER DEFAULT 0,
-                    total_bets INTEGER DEFAULT 0,
-                    total_wins INTEGER DEFAULT 0,
-                    gifts_received INTEGER DEFAULT 0
-                )
-                """
-            )
-            await db.commit()
+            await conn.commit()
 
     async def upsert_user(self, user_id: int, username: str, full_name: str) -> None:
-        async with aiosqlite.connect(self.path) as db:
-            await db.execute(
+        async with aiosqlite.connect(self.path) as conn:
+            await conn.execute(
                 """
                 INSERT INTO users (user_id, username, full_name)
                 VALUES (?, ?, ?)
@@ -476,137 +477,125 @@ class Database:
                     username = excluded.username,
                     full_name = excluded.full_name
                 """,
-                (user_id, username or "", full_name or ""),
+                (user_id, username, full_name),
             )
-            await db.commit()
+            await conn.commit()
 
     async def get_user(self, user_id: int) -> Dict[str, Any]:
-        async with aiosqlite.connect(self.path) as db:
-            db.row_factory = aiosqlite.Row
-            async with db.execute("SELECT * FROM users WHERE user_id = ?", (user_id,)) as cur:
-                row = await cur.fetchone()
-                if row:
-                    return dict(row)
-        return {
-            "user_id": user_id,
-            "username": "",
-            "full_name": "",
-            "piggy_balance": 0,
-            "total_bets": 0,
-            "total_wins": 0,
-            "gifts_received": 0,
-        }
+        async with aiosqlite.connect(self.path) as conn:
+            conn.row_factory = aiosqlite.Row
+            cur = await conn.execute("SELECT * FROM users WHERE user_id = ?", (user_id,))
+            row = await cur.fetchone()
+            if row:
+                return dict(row)
+            await conn.execute("INSERT OR IGNORE INTO users (user_id) VALUES (?)", (user_id,))
+            await conn.commit()
+            return {
+                "user_id": user_id,
+                "username": "",
+                "full_name": "",
+                "piggy_balance": 0,
+                "total_bets": 0,
+                "total_wins": 0,
+                "gifts_received": 0,
+            }
 
-    async def add_piggy_balance(self, user_id: int, stars: int, won: bool = False, gifts: int = 0) -> None:
-        async with aiosqlite.connect(self.path) as db:
-            await db.execute(
+    async def add_piggy_balance(
+        self,
+        user_id: int,
+        stars: int,
+        won: bool = False,
+        gifts: int = 0,
+    ) -> None:
+        async with aiosqlite.connect(self.path) as conn:
+            await conn.execute("INSERT OR IGNORE INTO users (user_id) VALUES (?)", (user_id,))
+            await conn.execute(
                 """
-                INSERT INTO users (user_id, piggy_balance, total_wins, gifts_received)
-                VALUES (?, ?, ?, ?)
-                ON CONFLICT(user_id) DO UPDATE SET
-                    piggy_balance = piggy_balance + excluded.piggy_balance,
-                    total_wins = total_wins + excluded.total_wins,
-                    gifts_received = gifts_received + excluded.gifts_received
+                UPDATE users
+                SET piggy_balance = piggy_balance + ?,
+                    total_wins = total_wins + ?,
+                    gifts_received = gifts_received + ?
+                WHERE user_id = ?
                 """,
-                (user_id, stars, 1 if won else 0, gifts),
+                (stars, 1 if won else 0, gifts, user_id),
             )
-            await db.commit()
+            await conn.commit()
 
-    async def deduct_piggy_balance(self, user_id: int, stars: int, gifts_sent: int) -> None:
-        async with aiosqlite.connect(self.path) as db:
-            await db.execute(
+    async def deduct_piggy_balance(self, user_id: int, stars_spent: int, gifts_sent: int) -> None:
+        async with aiosqlite.connect(self.path) as conn:
+            await conn.execute(
                 """
                 UPDATE users
                 SET piggy_balance = MAX(0, piggy_balance - ?),
                     gifts_received = gifts_received + ?
                 WHERE user_id = ?
                 """,
-                (stars, gifts_sent, user_id),
+                (stars_spent, gifts_sent, user_id),
             )
-            await db.commit()
-
-    async def get_active_race(self) -> Optional[Dict[str, Any]]:
-        """Возвращает текущий открытый или заблокированный (ожидающий старта) заезд."""
-        async with aiosqlite.connect(self.path) as db:
-            db.row_factory = aiosqlite.Row
-            async with db.execute(
-                "SELECT * FROM races WHERE status IN ('open', 'locked') ORDER BY id DESC LIMIT 1"
-            ) as cur:
-                row = await cur.fetchone()
-                return dict(row) if row else None
+            await conn.commit()
 
     async def create_race(self) -> Dict[str, Any]:
-        now_iso = now_msk().isoformat()
-        async with aiosqlite.connect(self.path) as db:
-            cur = await db.execute(
-                "INSERT INTO races (status, created_at, announced) VALUES ('open', ?, 0)",
-                (now_iso,),
+        created_at = now_msk().isoformat()
+        async with aiosqlite.connect(self.path) as conn:
+            cur = await conn.execute(
+                "INSERT INTO races (status, announced, total_pool, created_at) VALUES ('open', 0, 0, ?)",
+                (created_at,),
             )
-            race_id = cur.lastrowid
-            await db.commit()
-        return {
-            "id": race_id,
-            "status": "open",
-            "created_at": now_iso,
-            "finished_at": None,
-            "total_pool": 0,
-            "announced": 0,
-        }
+            await conn.commit()
+            return {
+                "id": cur.lastrowid,
+                "status": "open",
+                "announced": 0,
+                "total_pool": 0,
+                "created_at": created_at,
+            }
+
+    async def get_active_race(self) -> Optional[Dict[str, Any]]:
+        async with aiosqlite.connect(self.path) as conn:
+            conn.row_factory = aiosqlite.Row
+            cur = await conn.execute(
+                "SELECT * FROM races WHERE status IN ('open', 'locked') ORDER BY id DESC LIMIT 1"
+            )
+            row = await cur.fetchone()
+            return dict(row) if row else None
 
     async def mark_race_announced(self, race_id: int) -> None:
-        async with aiosqlite.connect(self.path) as db:
-            await db.execute("UPDATE races SET announced = 1 WHERE id = ?", (race_id,))
-            await db.commit()
+        async with aiosqlite.connect(self.path) as conn:
+            await conn.execute("UPDATE races SET announced = 1 WHERE id = ?", (race_id,))
+            await conn.commit()
 
-    async def set_race_status(self, race_id: int, status: str, total_pool: Optional[int] = None) -> None:
-        async with aiosqlite.connect(self.path) as db:
-            if status in ("finished", "cancelled"):
-                await db.execute(
-                    "UPDATE races SET status = ?, finished_at = ?, total_pool = COALESCE(?, total_pool) WHERE id = ?",
-                    (status, now_msk().isoformat(), total_pool, race_id),
+    async def set_race_status(
+        self,
+        race_id: int,
+        status: str,
+        total_pool: Optional[int] = None,
+    ) -> None:
+        async with aiosqlite.connect(self.path) as conn:
+            if total_pool is not None:
+                await conn.execute(
+                    "UPDATE races SET status = ?, total_pool = ? WHERE id = ?",
+                    (status, total_pool, race_id),
                 )
             else:
-                await db.execute("UPDATE races SET status = ? WHERE id = ?", (status, race_id))
-            await db.commit()
-
-    async def get_race_bets(self, race_id: int) -> List[RacerEntry]:
-        async with aiosqlite.connect(self.path) as db:
-            db.row_factory = aiosqlite.Row
-            async with db.execute(
-                "SELECT * FROM bets WHERE race_id = ? ORDER BY car_number ASC",
-                (race_id,),
-            ) as cur:
-                rows = await cur.fetchall()
-                return [
-                    RacerEntry(
-                        car_number=row["car_number"],
-                        user_id=row["user_id"],
-                        username=row["username"] or "",
-                        full_name=row["full_name"] or "",
-                        stars=row["stars"],
-                        charge_id=row["charge_id"] or "",
-                        is_dummy=bool(row["is_dummy"]),
-                    )
-                    for row in rows
-                ]
+                await conn.execute("UPDATE races SET status = ? WHERE id = ?", (status, race_id))
+            await conn.commit()
 
     async def is_car_taken(self, race_id: int, car_number: int) -> bool:
-        async with aiosqlite.connect(self.path) as db:
-            async with db.execute(
-                "SELECT 1 FROM bets WHERE race_id = ? AND car_number = ?",
+        async with aiosqlite.connect(self.path) as conn:
+            cur = await conn.execute(
+                "SELECT 1 FROM bets WHERE race_id = ? AND car_number = ? LIMIT 1",
                 (race_id, car_number),
-            ) as cur:
-                return (await cur.fetchone()) is not None
+            )
+            return (await cur.fetchone()) is not None
 
     async def has_user_bet_in_race(self, race_id: int, user_id: int) -> Optional[int]:
-        """Возвращает номер машины, если игрок уже участвует в этом заезде."""
-        async with aiosqlite.connect(self.path) as db:
-            async with db.execute(
-                "SELECT car_number FROM bets WHERE race_id = ? AND user_id = ?",
+        async with aiosqlite.connect(self.path) as conn:
+            cur = await conn.execute(
+                "SELECT car_number FROM bets WHERE race_id = ? AND user_id = ? LIMIT 1",
                 (race_id, user_id),
-            ) as cur:
-                row = await cur.fetchone()
-                return row[0] if row else None
+            )
+            row = await cur.fetchone()
+            return int(row[0]) if row else None
 
     async def add_bet(
         self,
@@ -619,31 +608,17 @@ class Database:
         charge_id: str,
         is_dummy: bool = False,
     ) -> bool:
-        """Сохраняет ставку. Возвращает False, если машина уже успела быть занята."""
-        try:
-            async with aiosqlite.connect(self.path) as db:
-                await db.execute(
+        async with aiosqlite.connect(self.path) as conn:
+            try:
+                await conn.execute(
                     """
-                    INSERT INTO bets (
-                        race_id, user_id, username, full_name,
-                        car_number, stars, charge_id, is_dummy, created_at
-                    )
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    INSERT INTO bets (race_id, user_id, username, full_name, car_number, stars, charge_id, is_dummy)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                     """,
-                    (
-                        race_id,
-                        user_id,
-                        username or "",
-                        full_name or "",
-                        car_number,
-                        stars,
-                        charge_id,
-                        1 if is_dummy else 0,
-                        now_msk().isoformat(),
-                    ),
+                    (race_id, user_id, username, full_name, car_number, stars, charge_id, 1 if is_dummy else 0),
                 )
                 if not is_dummy:
-                    await db.execute(
+                    await conn.execute(
                         """
                         INSERT INTO users (user_id, username, full_name, total_bets)
                         VALUES (?, ?, ?, 1)
@@ -652,68 +627,91 @@ class Database:
                             full_name = excluded.full_name,
                             total_bets = total_bets + 1
                         """,
-                        (user_id, username or "", full_name or ""),
+                        (user_id, username, full_name),
                     )
-                await db.commit()
-            return True
-        except sqlite3.IntegrityError:
-            return False
+                await conn.commit()
+                return True
+            except sqlite3.IntegrityError:
+                return False
+
+    async def get_race_bets(self, race_id: int) -> List[RacerEntry]:
+        async with aiosqlite.connect(self.path) as conn:
+            conn.row_factory = aiosqlite.Row
+            cur = await conn.execute(
+                "SELECT * FROM bets WHERE race_id = ? ORDER BY car_number ASC",
+                (race_id,),
+            )
+            rows = await cur.fetchall()
+            return [
+                RacerEntry(
+                    car_number=int(r["car_number"]),
+                    user_id=int(r["user_id"]),
+                    username=str(r["username"] or ""),
+                    full_name=str(r["full_name"] or ""),
+                    stars=int(r["stars"]),
+                    charge_id=str(r["charge_id"] or ""),
+                    is_dummy=bool(r["is_dummy"]),
+                )
+                for r in rows
+            ]
 
     async def save_race_results(self, race_id: int, placements: List[Tuple[int, int, int]]) -> None:
-        """
-        Сохраняет итоговые места и призы.
-        placements: список кортежей (car_number, place, prize_stars)
-        """
-        async with aiosqlite.connect(self.path) as db:
-            for car_num, place, prize in placements:
-                await db.execute(
-                    "UPDATE bets SET place = ?, prize_stars = ? WHERE race_id = ? AND car_number = ?",
-                    (place, prize, race_id, car_num),
-                )
-            await db.commit()
+        async with aiosqlite.connect(self.path) as conn:
+            await conn.executemany(
+                "UPDATE bets SET place = ?, prize_stars = ? WHERE race_id = ? AND car_number = ?",
+                [(place, prize, race_id, car_num) for car_num, place, prize in placements],
+            )
+            await conn.commit()
 
     async def get_stats_summary(self) -> Dict[str, int]:
-        async with aiosqlite.connect(self.path) as db:
-            async with db.execute("SELECT COUNT(*) FROM races WHERE status = 'finished'") as c1:
-                finished_races = (await c1.fetchone())[0]
-            async with db.execute("SELECT COUNT(*), COALESCE(SUM(stars), 0) FROM bets WHERE is_dummy = 0") as c2:
-                row = await c2.fetchone()
-                real_bets, real_volume = row[0], row[1]
-            async with db.execute("SELECT COUNT(*) FROM users") as c3:
-                users_count = (await c3.fetchone())[0]
-        return {
-            "finished_races": finished_races,
-            "real_bets": real_bets,
-            "real_volume": real_volume,
-            "users_count": users_count,
-        }
+        async with aiosqlite.connect(self.path) as conn:
+            c1 = await conn.execute("SELECT COUNT(*) FROM races WHERE status = 'finished'")
+            finished_races = int((await c1.fetchone())[0])
+
+            c2 = await conn.execute("SELECT COUNT(*) FROM users WHERE user_id > 0")
+            users_count = int((await c2.fetchone())[0])
+
+            c3 = await conn.execute("SELECT COUNT(*), COALESCE(SUM(stars), 0) FROM bets WHERE is_dummy = 0")
+            row3 = await c3.fetchone()
+            return {
+                "finished_races": finished_races,
+                "users_count": users_count,
+                "real_bets": int(row3[0]),
+                "real_volume": int(row3[1]),
+            }
 
 
 # ==============================================================================
-# 7. ГЕНЕРАТОР КОМПАКТНОЙ 15-СЕКУНДНОЙ ГОНКИ СО СВЕТОФОРОМ, КАМЕРОЙ И ЗВУКОМ
+# 7. ГЕНЕРАТОР КОМПАКТНОЙ 15-СЕКУНДНОЙ ГОНКИ С КРУПНОЙ КАМЕРОЙ, ИНТРИГОЙ И ЗВУКОМ
 # ==============================================================================
 class RaceVideoGenerator:
     """
-    Компактный (640×420) генератор 15-секундной гонки со звуком:
-      • Надёжная кириллица (проверка реальных глифов + автозагрузка шрифта при отсутствии).
-      • Стартовое табло F1 сверху: 3 красных круга загораются по очереди -> зелёный СТАРТ!
-      • Приближенная длинная трасса (3150 px) и плавная follow-камера за лидером + мини-карта сверху.
-      • Синтезированная звуковая дорожка: сигналы светофора, перегазовка на старте,
-        динамический рёв мотора (зависит от скорости лидера), нитро-ускорение и финишная фанфара.
+    Компактный (640×420) кинематографичный генератор 15-секундной гонки со звуком:
+      • Крупный план: видно ~5–6 дорожек одновременно (2–3 сверху, лидер в фокусе, 2–3 снизу).
+      • Плавная 2D follow-камера следит за лидером и по горизонтали (X), и по вертикали (Y) —
+        при обгоне камера эффектно перелетает на полосу нового лидера!
+      • Интрига до последнего метра: плотный пелотон, 4–6 смен лидера, турбо-рывки на
+        финишной прямой, индикатор догоняющего соперника за кадром (▲/▼), линии скорости
+        и вспышка фотофиниша.
+      • Сверху в начале гонки табло с 3 красными кругами -> зелёный СТАРТ!
+      • Синтезированный звук: сигналы старта, перегазовка, рёв мотора, свист обгона/турбо и фанфара.
     """
 
     WIDTH = 640
     HEIGHT = 420
-    HUD_HEIGHT = 50
-    CURB_HEIGHT = 8
-    WORLD_START_X = 115.0
-    WORLD_FINISH_X = 3150.0
-    CAR_W = 54
-    CAR_H = 22
+    HUD_HEIGHT = 54
+    VIEW_H = HEIGHT - HUD_HEIGHT          # 366 px видимой высоты трассы
+    CURB_HEIGHT = 12                      # Верхний и нижний поребрики всей 10-полосной трассы
+    LANE_H = 62                           # 366 / 62 ≈ 5.9 полос в кадре (3 сверху, лидер, 2 снизу)
+    WORLD_H = CURB_HEIGHT * 2 + MAX_CARS * LANE_H  # 644 px полная высота всех 10 полос
+    WORLD_START_X = 165.0
+    WORLD_FINISH_X = 3680.0
+    CAR_W = 84
+    CAR_H = 34
 
     # Тайминг гонки (15.0 секунд)
-    LIGHTS_ON_TIMES = (0.50, 1.30, 2.10)  # Загорание 1-го, 2-го и 3-го красного круга
-    GO_TIME = 2.90                        # Зелёный сигнал и старт машин!
+    LIGHTS_ON_TIMES = (0.45, 1.25, 2.05)  # Загорание 1-го, 2-го и 3-го красного круга
+    GO_TIME = 2.85                        # Зелёный сигнал и старт машин!
 
     CAR_PALETTE = [
         (239, 68, 68),    # #1 Красный
@@ -730,10 +728,10 @@ class RaceVideoGenerator:
 
     def __init__(self) -> None:
         self._font_path = self._resolve_cyrillic_font_path()
-        self.font_bold_lg = self._make_font(18)
+        self.font_bold_lg = self._make_font(17)
         self.font_bold_md = self._make_font(13)
         self.font_bold_sm = self._make_font(11)
-        self.font_title = self._make_font(24)
+        self.font_title = self._make_font(23)
 
     @staticmethod
     def _font_supports_cyrillic(font_path: str) -> bool:
@@ -752,22 +750,18 @@ class RaceVideoGenerator:
         """Ищет системный шрифт с кириллицей (Android/Termux/Linux/Windows/macOS) или скачивает 1 раз."""
         candidates = [
             FONT_CACHE_PATH,
-            # Android / Termux
             "/system/fonts/Roboto-Bold.ttf",
             "/system/fonts/NotoSans-Bold.ttf",
             "/system/fonts/DroidSans-Bold.ttf",
             "/data/data/com.termux/files/usr/share/fonts/TTF/DejaVuSans-Bold.ttf",
-            # Linux
             "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
             "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
             "/usr/share/fonts/truetype/noto/NotoSans-Bold.ttf",
             "/usr/share/fonts/truetype/ubuntu/Ubuntu-B.ttf",
             "/usr/share/fonts/truetype/freefont/FreeSansBold.ttf",
-            # Windows
             "C:/Windows/Fonts/arialbd.ttf",
             "C:/Windows/Fonts/segoeuib.ttf",
             "C:/Windows/Fonts/calibrib.ttf",
-            # macOS
             "/System/Library/Fonts/Supplemental/Arial Bold.ttf",
         ]
         for path in candidates:
@@ -775,7 +769,6 @@ class RaceVideoGenerator:
                 logger.info(f"Выбран шрифт с кириллицей: {path}")
                 return path
 
-        # Если системного шрифта с кириллицей нет — скачиваем DejaVuSans-Bold.ttf один раз в кэш
         mirrors = [
             "https://github.com/dejavu-fonts/dejavu-fonts/raw/master/ttf/DejaVuSans-Bold.ttf",
             "https://raw.githubusercontent.com/googlefonts/roboto/main/src/hinted/Roboto-Bold.ttf",
@@ -804,38 +797,60 @@ class RaceVideoGenerator:
                 pass
         return ImageFont.load_default()
 
+    @classmethod
+    def _lane_center_world_y(cls, car_number: int) -> float:
+        """Возвращает мировую Y-координату центра полосы машины (1..10)."""
+        return cls.CURB_HEIGHT + (car_number - 0.5) * cls.LANE_H
+
     def _simulate_race(
         self,
         racers: List[RacerEntry],
         total_frames: int,
-    ) -> Tuple[Dict[int, List[float]], Dict[int, List[bool]], List[RacerEntry], float]:
+    ) -> Tuple[Dict[int, List[float]], Dict[int, List[bool]], List[RacerEntry], float, List[float]]:
         """
-        Симулирует 15-секундный заезд:
-          • 0.0с–2.9с: машины стоят на стартовой решётке (лёгкая вибрация от газа).
-          • 2.9с–13.4с: плотная борьба с обгонами и нитро-ускорениями до финиша (WORLD_FINISH_X).
-          • 13.4с–15.0с: финишный выкат и подиум.
-        Возвращает: (positions, boosts, ranking, winner_finish_sec).
+        Честная, но максимально напряжённая симуляция заезда:
+          • Все машины имеют абсолютно равные шансы (случайная перестановка ролей).
+          • До 78% дистанции работает динамический слипстрим — пелотон идёт плотно,
+            лидер меняется 4–6 раз по ходу гонки.
+          • На последних 2.5 секундах (финишная прямая) 3–4 случайных претендента
+            включают турбо-рывок и решают исход на фотофинише в миллиметрах!
+        Возвращает: (positions, boosts, ranking, winner_finish_sec, overtake_times_sec).
         """
         go_frame = int(self.GO_TIME * RACE_FPS)
-        target_finish_frame = int(13.4 * RACE_FPS)
+        target_finish_frame = int(13.25 * RACE_FPS)
         race_frames = max(1, target_finish_frame - go_frame)
         track_dist = self.WORLD_FINISH_X - self.WORLD_START_X
 
-        car_params = {}
+        # Случайно назначаем каждому участнику характер прохождения дистанции (100% честно)
+        shuffled_nums = [r.car_number for r in racers]
+        random.shuffle(shuffled_nums)
+        final_contenders = set(shuffled_nums[: min(4, len(shuffled_nums))])
+        early_rockets = set(shuffled_nums[min(2, len(shuffled_nums) - 1) : min(5, len(shuffled_nums))])
+
+        car_params: Dict[int, Dict[str, Any]] = {}
         for r in racers:
-            car_params[r.car_number] = {
-                "base": random.uniform(0.95, 1.05),
-                "freq1": random.uniform(2.0, 3.8),
+            cn = r.car_number
+            # Финальный рывок на финишной прямой у случайных претендентов
+            has_late_nitro = cn in final_contenders
+            late_start = random.randint(int(race_frames * 0.74), int(race_frames * 0.85))
+            late_len = random.randint(24, 42)
+            car_params[cn] = {
+                "base": random.uniform(0.96, 1.04),
+                "freq1": random.uniform(2.6, 4.4),
                 "phase1": random.uniform(0, math.tau),
-                "freq2": random.uniform(4.8, 8.2),
+                "freq2": random.uniform(5.2, 8.8),
                 "phase2": random.uniform(0, math.tau),
-                "boost_frame": random.randint(int(race_frames * 0.22), int(race_frames * 0.85)),
-                "boost_len": random.randint(20, 42),
-                "boost_power": random.uniform(0.28, 0.52),
-                "launch_kick": random.uniform(0.92, 1.12),
+                "mid_boost_start": random.randint(int(race_frames * 0.16), int(race_frames * 0.64)),
+                "mid_boost_len": random.randint(18, 34),
+                "mid_boost_power": random.uniform(0.32, 0.56),
+                "has_late_nitro": has_late_nitro,
+                "late_start": late_start,
+                "late_len": late_len,
+                "late_power": random.uniform(0.36, 0.64) if has_late_nitro else random.uniform(0.05, 0.25),
+                "launch_kick": random.uniform(1.06, 1.20) if cn in early_rockets else random.uniform(0.88, 1.05),
+                "sprint_finish": random.uniform(0.95, 1.18) if has_late_nitro else random.uniform(0.82, 0.98),
             }
 
-        # Просчитываем сырые шаги с лёгким rubber-banding, чтобы пелотон шёл плотно в камере
         raw_trajs: Dict[int, List[float]] = {r.car_number: [0.0] * total_frames for r in racers}
         boosts: Dict[int, List[bool]] = {r.car_number: [False] * total_frames for r in racers}
 
@@ -843,26 +858,38 @@ class RaceVideoGenerator:
         for f in range(go_frame, total_frames):
             rf = f - go_frame
             t = rf / float(race_frames)
-            # Плавный разгон с места за первые 0.7с
-            accel_ramp = min(1.0, rf / (0.70 * RACE_FPS))
+            accel_ramp = min(1.0, rf / (0.65 * RACE_FPS))
             leader_val = max(cur_vals.values()) if cur_vals else 0.0
 
             for r in racers:
                 cn = r.car_number
                 p = car_params[cn]
                 wave = (
-                    0.22 * math.sin(t * p["freq1"] * math.pi + p["phase1"])
-                    + 0.12 * math.cos(t * p["freq2"] * math.pi + p["phase2"])
+                    0.26 * math.sin(t * p["freq1"] * math.pi + p["phase1"])
+                    + 0.14 * math.cos(t * p["freq2"] * math.pi + p["phase2"])
                 )
-                in_boost = p["boost_frame"] <= rf <= (p["boost_frame"] + p["boost_len"])
-                boost_add = p["boost_power"] if in_boost else 0.0
-                # Небольшой слипстрим для отстающих, чтобы в приближенной камере шла борьба
-                gap = max(0.0, leader_val - cur_vals[cn])
-                slipstream = min(0.16, gap * 0.004) if t < 0.88 else 0.0
-                jitter = random.uniform(-0.08, 0.10)
 
-                speed = max(0.30, (p["base"] + wave + boost_add + slipstream + jitter))
-                speed *= (0.28 + 0.72 * accel_ramp * p["launch_kick"])
+                mid_boost = p["mid_boost_start"] <= rf <= (p["mid_boost_start"] + p["mid_boost_len"])
+                late_boost = p["has_late_nitro"] and (p["late_start"] <= rf <= (p["late_start"] + p["late_len"]))
+                in_boost = mid_boost or late_boost
+                boost_add = (p["mid_boost_power"] if mid_boost else 0.0) + (p["late_power"] if late_boost else 0.0)
+
+                # Плотный слипстрим до 78% дистанции: держит борьбу напряжённой и порождает обгоны
+                gap = max(0.0, leader_val - cur_vals[cn])
+                if t < 0.78:
+                    slipstream = min(0.36, gap * 0.011)
+                else:
+                    # На финишной прямой слипстрим ослабевает — решает чистый спурт и нитро!
+                    slipstream = min(0.08, gap * 0.002)
+
+                # Лёгкое «сопротивление воздуха» лидеру до 75%, чтобы его реально догоняли и обгоняли
+                leader_drag = -0.11 if (t < 0.75 and gap < 1.5) else 0.0
+                finish_mult = p["sprint_finish"] if t >= 0.78 else 1.0
+                jitter = random.uniform(-0.07, 0.09)
+
+                speed = max(0.34, (p["base"] + wave + boost_add + slipstream + leader_drag + jitter) * finish_mult)
+                speed *= (0.25 + 0.75 * accel_ramp * p["launch_kick"])
+
                 cur_vals[cn] += speed
                 raw_trajs[cn][f] = cur_vals[cn]
                 boosts[cn][f] = in_boost
@@ -879,9 +906,8 @@ class RaceVideoGenerator:
             exact_finish: Optional[float] = None
             for f in range(total_frames):
                 if f < go_frame:
-                    # Лёгкая дрожь мотора на старте во время перегазовки
                     t_sec = f / float(RACE_FPS)
-                    rev_shake = 1.2 * math.sin(f * 1.9) if (0.85 <= t_sec <= 1.15 or 1.75 <= t_sec <= 2.05) else 0.0
+                    rev_shake = 1.6 * math.sin(f * 2.1) if (0.75 <= t_sec <= 1.08 or 1.65 <= t_sec <= 1.98) else 0.0
                     x_pos = self.WORLD_START_X + rev_shake
                 else:
                     x_pos = self.WORLD_START_X + raw_trajs[cn][f] * scale
@@ -889,8 +915,8 @@ class RaceVideoGenerator:
                         prev_x = xs[-1] if xs else self.WORLD_START_X
                         frac = (self.WORLD_FINISH_X - prev_x) / max(1e-6, (x_pos - prev_x))
                         exact_finish = (f - 1) + frac
-                    if x_pos > self.WORLD_FINISH_X + 95:
-                        x_pos = self.WORLD_FINISH_X + 95 + (x_pos - (self.WORLD_FINISH_X + 95)) * 0.15
+                    if x_pos > self.WORLD_FINISH_X + 125:
+                        x_pos = self.WORLD_FINISH_X + 125 + (x_pos - (self.WORLD_FINISH_X + 125)) * 0.14
                 xs.append(x_pos)
 
             positions[cn] = xs
@@ -900,8 +926,21 @@ class RaceVideoGenerator:
                 finish_frame_map[cn] = total_frames + (self.WORLD_FINISH_X - xs[-1])
 
         ranking = sorted(racers, key=lambda r: finish_frame_map[r.car_number])
-        winner_finish_sec = min(RACE_DURATION_SEC - 1.0, finish_frame_map[ranking[0].car_number] / float(RACE_FPS))
-        return positions, boosts, ranking, winner_finish_sec
+        winner_finish_sec = min(RACE_DURATION_SEC - 1.1, finish_frame_map[ranking[0].car_number] / float(RACE_FPS))
+
+        # Фиксируем моменты смены лидера (для звука обгона и всплывающего баннера «ОБГОН!»)
+        overtake_times: List[float] = []
+        prev_leader_car: Optional[int] = None
+        last_overtake_sec = -10.0
+        for f in range(go_frame + 12, int(winner_finish_sec * RACE_FPS)):
+            lead_car = max(racers, key=lambda r: positions[r.car_number][f]).car_number
+            t_sec = f / float(RACE_FPS)
+            if prev_leader_car is not None and lead_car != prev_leader_car and (t_sec - last_overtake_sec) >= 0.75:
+                overtake_times.append(t_sec)
+                last_overtake_sec = t_sec
+            prev_leader_car = lead_car
+
+        return positions, boosts, ranking, winner_finish_sec, overtake_times
 
     def _synthesize_race_audio(
         self,
@@ -910,20 +949,20 @@ class RaceVideoGenerator:
         positions: Dict[int, List[float]],
         boosts: Dict[int, List[bool]],
         winner_finish_sec: float,
+        overtake_times: List[float],
     ) -> None:
         """
         Генерирует 15-секундную звуковую дорожку (.wav, 22050 Hz, mono):
-          • 3 коротких сигнала зажигания красных огней + яркий сигнал СТАРТ!
-          • Перегазовка на стартовой линии («врум-врум») + динамический звук мотора во время гонки.
-          • Звук турбо-ускорения, когда лидер включает нитро.
-          • Финишная победная фанфара при пересечении черты.
+          • 3 сигнала светофора + яркий СТАРТ!
+          • Перегазовка на решётке -> рёв мотора + переключения передач -> выкат.
+          • Вжух-свист при обгоне (смене лидера) и визг турбины на нитро.
+          • Победная фанфара на фотофинише.
         """
         sr = 22050
         total_frames = RACE_DURATION_SEC * RACE_FPS
         samples_per_frame = sr // RACE_FPS
         total_samples = total_frames * samples_per_frame
 
-        # Вычисляем скорость лидера и флаг буста для каждого видеокадра
         leader_speeds: List[float] = []
         leader_boosts: List[bool] = []
         prev_lead_x = self.WORLD_START_X
@@ -940,8 +979,6 @@ class RaceVideoGenerator:
         whine_phase = 0.0
         lp_noise = 0.0
         twopi = math.tau
-
-        # Ноты победной фанфары (C5, E5, G5, C6)
         fanfare_notes = (523.25, 659.25, 783.99, 1046.50)
 
         for idx in range(total_samples):
@@ -949,29 +986,28 @@ class RaceVideoGenerator:
             f_idx = min(total_frames - 1, idx // samples_per_frame)
             sample = 0.0
 
-            # 1. Звук мотора / газа (перегазовка на старте -> разгон -> переключения передач -> выкат)
+            # 1. Мотор и газ
             if t < self.GO_TIME:
-                # Холостой ход + две короткие перегазовки («врум-врум!»)
                 rev = 0.0
-                for blip_t in (0.95, 1.85):
+                for blip_t in (0.90, 1.80):
                     dt_b = abs(t - blip_t)
                     if dt_b < 0.22:
                         rev = max(rev, math.cos((dt_b / 0.22) * (math.pi * 0.5)))
-                eng_freq = 56.0 + 62.0 * rev
-                eng_amp = 0.14 + 0.13 * rev
+                eng_freq = 56.0 + 66.0 * rev
+                eng_amp = 0.14 + 0.14 * rev
             elif t < winner_finish_sec:
-                # Активный разгон + динамика от скорости лидера + циклы передач
                 race_t = t - self.GO_TIME
-                norm_spd = min(1.4, leader_speeds[f_idx] / 12.0)
-                gear_cycle = (race_t % 2.4) / 2.4
-                boost_bonus = 36.0 if leader_boosts[f_idx] else 0.0
-                eng_freq = 86.0 + 48.0 * norm_spd + 28.0 * gear_cycle + boost_bonus
+                norm_spd = min(1.5, leader_speeds[f_idx] / 13.5)
+                gear_cycle = (race_t % 2.1) / 2.1
+                boost_bonus = 40.0 if leader_boosts[f_idx] else 0.0
+                # На финишной прямой мотор звучит выше и напряжённее!
+                tension = 22.0 if t > (winner_finish_sec - 2.6) else 0.0
+                eng_freq = 86.0 + 50.0 * norm_spd + 28.0 * gear_cycle + boost_bonus + tension
                 eng_amp = 0.21 + (0.06 if leader_boosts[f_idx] else 0.0)
             else:
-                # Плавный выкат после финиша
                 after_t = t - winner_finish_sec
                 fade = max(0.0, 1.0 - after_t / 1.4)
-                eng_freq = 120.0 * fade + 45.0
+                eng_freq = 122.0 * fade + 45.0
                 eng_amp = 0.18 * fade
 
             eng_phase += twopi * eng_freq / sr
@@ -982,20 +1018,26 @@ class RaceVideoGenerator:
                 + 0.30 * math.sin(2.0 * eng_phase)
                 + 0.18 * math.sin(3.0 * eng_phase)
             )
-
-            # Мягкий выхлоп / шум шин (однополюсный НЧ-фильтр)
             white = random.uniform(-1.0, 1.0)
-            lp_noise = lp_noise * 0.86 + white * 0.14
+            lp_noise = lp_noise * 0.85 + white * 0.15
             sample += engine_wave * eng_amp + lp_noise * (eng_amp * 0.32)
 
             # 2. Свист турбины (нитро)
-            if t >= self.GO_TIME and t < winner_finish_sec and leader_boosts[f_idx]:
-                whine_phase += twopi * 560.0 / sr
+            if self.GO_TIME <= t < winner_finish_sec and leader_boosts[f_idx]:
+                whine_phase += twopi * 610.0 / sr
                 if whine_phase > twopi:
                     whine_phase -= twopi
-                sample += 0.085 * math.sin(whine_phase)
+                sample += 0.09 * math.sin(whine_phase)
 
-            # 3. Сигналы стартового табло (3 красных круга -> зелёный СТАРТ)
+            # 3. Звук обгона (короткий свистящий «вжух!»)
+            for ot in overtake_times:
+                dt_o = t - ot
+                if 0.0 <= dt_o < 0.26:
+                    env = math.sin((dt_o / 0.26) * math.pi)
+                    sweep_f = 340.0 + 520.0 * (dt_o / 0.26)
+                    sample += 0.16 * env * math.sin(twopi * sweep_f * dt_o)
+
+            # 4. Стартовое табло (3 красных круга -> зелёный СТАРТ)
             for bt in self.LIGHTS_ON_TIMES:
                 dt = t - bt
                 if 0.0 <= dt < 0.22:
@@ -1003,24 +1045,23 @@ class RaceVideoGenerator:
                     sample += 0.34 * env * (math.sin(twopi * 523.25 * dt) + 0.3 * math.sin(twopi * 1046.5 * dt))
 
             dt_go = t - self.GO_TIME
-            if 0.0 <= dt_go < 0.48:
-                env = min(1.0, dt_go / 0.012) * math.exp(-dt_go * 4.2)
-                sample += 0.40 * env * (
+            if 0.0 <= dt_go < 0.50:
+                env = min(1.0, dt_go / 0.012) * math.exp(-dt_go * 4.0)
+                sample += 0.42 * env * (
                     math.sin(twopi * 1046.5 * dt_go)
                     + 0.45 * math.sin(twopi * 783.99 * dt_go)
                 )
 
-            # 4. Финишная победная фанфара
+            # 5. Финишная победная фанфара
             dt_fin = t - winner_finish_sec
-            if 0.0 <= dt_fin < 1.15:
+            if 0.0 <= dt_fin < 1.20:
                 note_idx = min(len(fanfare_notes) - 1, int(dt_fin / 0.13))
                 note_t = dt_fin - note_idx * 0.13
                 freq = fanfare_notes[note_idx]
-                decay = 3.2 if note_idx == len(fanfare_notes) - 1 else 7.5
+                decay = 3.0 if note_idx == len(fanfare_notes) - 1 else 7.5
                 env = min(1.0, note_t / 0.01) * math.exp(-note_t * decay)
-                sample += 0.28 * env * (math.sin(twopi * freq * note_t) + 0.25 * math.sin(twopi * freq * 2.0 * note_t))
+                sample += 0.30 * env * (math.sin(twopi * freq * note_t) + 0.25 * math.sin(twopi * freq * 2.0 * note_t))
 
-            # Мягкое ограничение, чтобы не было хрипов
             clamped = max(-0.95, min(0.95, sample))
             buf[idx] = int(clamped * 32767)
 
@@ -1030,93 +1071,142 @@ class RaceVideoGenerator:
             wf.setframerate(sr)
             wf.writeframes(buf.tobytes())
 
-    def _draw_scrolling_track(
+    def _draw_viewport_track(
         self,
         draw: ImageDraw.ImageDraw,
         cam_x: float,
+        cam_y: float,
+        leader_car_num: int,
+        elapsed_sec: float,
+        frame_idx: int,
+        high_speed: bool,
     ) -> None:
-        """Рисует приближенный участок трассы в координатах текущей камеры cam_x."""
-        track_top = self.HUD_HEIGHT + self.CURB_HEIGHT
-        track_bottom = self.HEIGHT - self.CURB_HEIGHT
-        lane_h = (track_bottom - track_top) / MAX_CARS
-
-        # Полосы асфальта
+        """
+        Рисует приближенный участок трассы в координатах viewport (WIDTH × VIEW_H).
+        В кадре видно ~5–6 полос (2–3 сверху, подсвеченная полоса лидера и 2–3 снизу).
+        """
+        # 1. Полосы асфальта (только попадающие в текущую камеру cam_y)
         for i in range(MAX_CARS):
-            y0 = int(track_top + i * lane_h)
-            y1 = int(track_top + (i + 1) * lane_h)
-            asphalt = (30, 36, 48) if i % 2 == 0 else (24, 29, 40)
-            draw.rectangle([0, y0, self.WIDTH, y1], fill=asphalt)
+            wy0 = self.CURB_HEIGHT + i * self.LANE_H
+            wy1 = wy0 + self.LANE_H
+            sy0 = int(wy0 - cam_y)
+            sy1 = int(wy1 - cam_y)
+            if sy1 < 0 or sy0 > self.VIEW_H:
+                continue
 
-            # Бегущий пунктир разметки
-            if i > 0:
-                dash_step = 44
+            is_leader_lane = (i + 1 == leader_car_num) and (elapsed_sec >= self.GO_TIME)
+            if is_leader_lane:
+                # Лёгкая подсветка дорожки текущего лидера
+                asphalt = (36, 46, 66)
+            else:
+                asphalt = (29, 35, 47) if i % 2 == 0 else (23, 28, 39)
+
+            draw.rectangle([0, max(0, sy0), self.WIDTH, min(self.VIEW_H, sy1)], fill=asphalt)
+
+            # Крупный полупрозрачный номер дорожки на асфальте каждые 320px
+            lane_tag = f"#{i + 1}"
+            mark_step = 320
+            first_mark = int(cam_x // mark_step) * mark_step
+            for wx in range(first_mark, int(cam_x + self.WIDTH + mark_step), mark_step):
+                if wx <= self.WORLD_START_X + 60 or wx >= self.WORLD_FINISH_X - 60:
+                    continue
+                msx = int(wx - cam_x)
+                draw.text((msx, sy0 + self.LANE_H // 2 - 9), lane_tag, fill=(44, 54, 72), font=self.font_bold_lg)
+
+            # Бегущий пунктир разделителя полос
+            if i > 0 and 0 <= sy0 <= self.VIEW_H:
+                dash_step = 56
                 offset = int(cam_x) % dash_step
                 for sx in range(-offset, self.WIDTH + dash_step, dash_step):
-                    draw.line([(sx, y0), (sx + 20, y0)], fill=(64, 77, 98), width=1)
+                    draw.line([(sx, sy0), (sx + 26, sy0)], fill=(71, 85, 105), width=2)
 
-        # Бегущие красно-белые поребрики сверху и снизу
-        stripe_w = 24
+            # Золотистая кромка у дорожки лидера
+            if is_leader_lane:
+                lead_col = self.CAR_PALETTE[leader_car_num - 1]
+                if 0 <= sy0 <= self.VIEW_H:
+                    draw.line([(0, sy0 + 1), (self.WIDTH, sy0 + 1)], fill=lead_col, width=1)
+                if 0 <= sy1 <= self.VIEW_H:
+                    draw.line([(0, sy1 - 1), (self.WIDTH, sy1 - 1)], fill=lead_col, width=1)
+
+        # 2. Верхний и нижний красно-белые поребрики (видны только когда камера у 1-й или 10-й полосы)
+        stripe_w = 28
         curb_offset = int(cam_x) % (stripe_w * 2)
+        top_y0, top_y1 = int(-cam_y), int(self.CURB_HEIGHT - cam_y)
+        bot_y0, bot_y1 = int(self.WORLD_H - self.CURB_HEIGHT - cam_y), int(self.WORLD_H - cam_y)
+
         for sx in range(-curb_offset, self.WIDTH + stripe_w * 2, stripe_w):
             world_idx = int((sx + cam_x) // stripe_w)
             col = (220, 38, 38) if world_idx % 2 == 0 else (241, 245, 249)
-            draw.rectangle([sx, self.HUD_HEIGHT, sx + stripe_w, track_top], fill=col)
-            draw.rectangle([sx, track_bottom, sx + stripe_w, self.HEIGHT], fill=col)
+            if top_y1 > 0 and top_y0 < self.VIEW_H:
+                draw.rectangle([sx, max(0, top_y0), sx + stripe_w, min(self.VIEW_H, top_y1)], fill=col)
+            if bot_y1 > 0 and bot_y0 < self.VIEW_H:
+                draw.rectangle([sx, max(0, bot_y0), sx + stripe_w, min(self.VIEW_H, bot_y1)], fill=col)
 
-        # Метки дистанции (100м, 200м ... 900м) на асфальте
+        # 3. Линии дистанции (100м .. 900м)
         total_dist = self.WORLD_FINISH_X - self.WORLD_START_X
         for step in range(1, 10):
             wx = self.WORLD_START_X + total_dist * (step / 10.0)
             sx = int(wx - cam_x)
-            if -30 <= sx <= self.WIDTH + 30:
-                draw.line([(sx, track_top), (sx, track_bottom)], fill=(51, 65, 85), width=2)
-                draw.text((sx + 4, track_top + 3), f"{step * 100}м", fill=(100, 116, 139), font=self.font_bold_sm)
+            if -35 <= sx <= self.WIDTH + 35:
+                draw.line([(sx, 0), (sx, self.VIEW_H)], fill=(51, 65, 85), width=2)
+                rem_m = (10 - step) * 100
+                dist_label = f"{rem_m}м до финиша" if rem_m <= 300 else f"{step * 100}м"
+                col_txt = (251, 191, 36) if rem_m <= 200 else (100, 116, 139)
+                draw.text((sx + 5, 6), dist_label, fill=col_txt, font=self.font_bold_sm)
 
-        # Стартовая линия (если в кадре)
+        # 4. Стартовая решётка
         start_sx = int(self.WORLD_START_X - cam_x)
-        if -10 <= start_sx <= self.WIDTH + 10:
-            draw.line([(start_sx, track_top), (start_sx, track_bottom)], fill=(226, 232, 240), width=3)
+        if -12 <= start_sx <= self.WIDTH + 12:
+            draw.line([(start_sx, 0), (start_sx, self.VIEW_H)], fill=(226, 232, 240), width=4)
 
-        # Клетчатая финишная линия (если в кадре)
+        # 5. Клетчатый финиш
         fin_sx = int(self.WORLD_FINISH_X - cam_x)
-        if -30 <= fin_sx <= self.WIDTH + 30:
-            cell = 10
-            for r_idx, fy in enumerate(range(track_top, track_bottom, cell)):
+        if -40 <= fin_sx <= self.WIDTH + 40:
+            cell = 12
+            for r_idx, fy in enumerate(range(0, self.VIEW_H, cell)):
                 for c_idx in range(3):
                     fx = fin_sx + c_idx * cell
                     c = (248, 250, 252) if (r_idx + c_idx) % 2 == 0 else (15, 23, 42)
-                    draw.rectangle([fx, fy, fx + cell, min(fy + cell, track_bottom)], fill=c)
+                    draw.rectangle([fx, fy, fx + cell, min(fy + cell, self.VIEW_H)], fill=c)
+
+        # 6. Кинематографичные линии скорости (усиливаются на высокой скорости / турбо)
+        if elapsed_sec >= self.GO_TIME:
+            line_count = 14 if high_speed else 6
+            for k in range(line_count):
+                ly = ((k * 59 + frame_idx * 17) % (self.VIEW_H - 12)) + 6
+                lx = self.WIDTH - ((frame_idx * (38 if high_speed else 24) + k * 97) % (self.WIDTH + 90))
+                llen = 42 if high_speed else 22
+                lcol = (148, 163, 184) if high_speed else (58, 70, 92)
+                draw.line([(lx, ly), (lx + llen, ly)], fill=lcol, width=1)
 
     def _draw_start_gantry(self, draw: ImageDraw.ImageDraw, elapsed_sec: float) -> None:
         """
-        Рисует сверху реалистичное стартовое табло с 3 кругами:
+        Рисует сверху реалистичное стартовое табло с 3 кругами внутри viewport:
           • По очереди загораются 3 красных круга -> затем зелёный СТАРТ!
-          • После 3.5с плавно уезжает вверх за пределы кадра.
+          • После 3.45с плавно уезжает вверх за пределы кадра.
         """
         if elapsed_sec > 4.05:
             return
 
-        # Плавный подъём табло вверх после старта
         slide_offset = 0
-        if elapsed_sec > 3.50:
-            progress = (elapsed_sec - 3.50) / 0.55
-            slide_offset = -int(progress * 90)
+        if elapsed_sec > 3.45:
+            progress = (elapsed_sec - 3.45) / 0.55
+            slide_offset = -int(progress * 96)
 
-        box_w, box_h = 204, 62
+        box_w, box_h = 216, 66
         bx0 = (self.WIDTH - box_w) // 2
-        by0 = self.HUD_HEIGHT + 12 + slide_offset
+        by0 = 12 + slide_offset
         bx1 = bx0 + box_w
         by1 = by0 + box_h
 
-        # Крепления табло к верху кадра (рисуем только пока табло ниже панели HUD)
-        if by0 + 4 > self.HUD_HEIGHT:
-            draw.rectangle([bx0 + 28, self.HUD_HEIGHT, bx0 + 36, by0 + 4], fill=(51, 65, 85))
-            draw.rectangle([bx1 - 36, self.HUD_HEIGHT, bx1 - 28, by0 + 4], fill=(51, 65, 85))
+        # Крепления к верхней границе viewport (строгая защита от y1 < y0)
+        if by0 + 4 > 0:
+            draw.rectangle([bx0 + 30, 0, bx0 + 38, by0 + 4], fill=(51, 65, 85))
+            draw.rectangle([bx1 - 38, 0, bx1 - 30, by0 + 4], fill=(51, 65, 85))
 
-        # Корпус табло
         draw.rounded_rectangle(
             [bx0, by0, bx1, by1],
-            radius=12,
+            radius=13,
             fill=(15, 23, 42),
             outline=(100, 116, 139),
             width=2,
@@ -1125,27 +1215,21 @@ class RaceVideoGenerator:
         is_go = elapsed_sec >= self.GO_TIME
         lit_reds = sum(1 for t_on in self.LIGHTS_ON_TIMES if elapsed_sec >= t_on)
 
-        # 3 больших круга-фонаря
         cy = by0 + box_h // 2
-        radius = 18
+        radius = 19
         for idx in range(3):
-            cx = bx0 + 42 + idx * 60
-            # Тёмное гнездо лампы
+            cx = bx0 + 44 + idx * 64
             draw.ellipse([cx - radius - 3, cy - radius - 3, cx + radius + 3, cy + radius + 3], fill=(9, 13, 22))
             if is_go:
-                # Яркий зелёный свет + блик
                 draw.ellipse([cx - radius, cy - radius, cx + radius, cy + radius], fill=(34, 197, 94), outline=(187, 247, 208), width=2)
                 draw.ellipse([cx - 8, cy - 10, cx + 2, cy - 2], fill=(220, 252, 231))
             elif idx < lit_reds:
-                # Яркий красный свет + блик
                 draw.ellipse([cx - radius, cy - radius, cx + radius, cy + radius], fill=(239, 68, 68), outline=(254, 202, 202), width=2)
                 draw.ellipse([cx - 8, cy - 10, cx + 2, cy - 2], fill=(254, 226, 226))
             else:
-                # Погашенная лампа
                 draw.ellipse([cx - radius, cy - radius, cx + radius, cy + radius], fill=(55, 24, 28), outline=(71, 85, 105), width=1)
 
-        # Подпись СТАРТ! под табло сразу при зелёном сигнале
-        if is_go and elapsed_sec < 3.65:
+        if is_go and elapsed_sec < 3.60:
             go_txt = "СТАРТ!"
             gb = draw.textbbox((0, 0), go_txt, font=self.font_title)
             gw, gh = gb[2] - gb[0], gb[3] - gb[1]
@@ -1158,71 +1242,94 @@ class RaceVideoGenerator:
         self,
         draw: ImageDraw.ImageDraw,
         screen_nose_x: float,
-        center_y: int,
+        screen_center_y: float,
         car_number: int,
         label: str,
         is_boosting: bool,
+        is_leader: bool,
         frame_idx: int,
     ) -> None:
-        """Рисует компактный детализированный болид и подпись участника в координатах экрана."""
-        if screen_nose_x < -140 or screen_nose_x > self.WIDTH + 160:
+        """Рисует крупный детализированный гоночный болид с пламенем турбо и бейджем @username."""
+        if (
+            screen_nose_x < -190
+            or screen_nose_x > self.WIDTH + 200
+            or screen_center_y < -40
+            or screen_center_y > self.VIEW_H + 40
+        ):
             return
 
         color = self.CAR_PALETTE[car_number - 1]
-        dark_color = tuple(max(0, c - 65) for c in color)
-        light_color = tuple(min(255, c + 65) for c in color)
+        dark_color = tuple(max(0, c - 70) for c in color)
+        light_color = tuple(min(255, c + 70) for c in color)
 
-        x1 = int(screen_nose_x)
+        cx = int(screen_nose_x)
+        cy = int(screen_center_y)
+        x1 = cx
         x0 = x1 - self.CAR_W
-        y0 = center_y - self.CAR_H // 2
-        y1 = center_y + self.CAR_H // 2
+        y0 = cy - self.CAR_H // 2
+        y1 = cy + self.CAR_H // 2
 
         # Пламя турбо-ускорения
         if is_boosting:
-            flame_len = 13 + (frame_idx % 3) * 5
-            draw.polygon([(x0, center_y - 4), (x0 - flame_len, center_y), (x0, center_y + 4)], fill=(251, 146, 60))
-            draw.polygon([(x0, center_y - 2), (x0 - flame_len // 2, center_y), (x0, center_y + 2)], fill=(254, 240, 138))
+            flame_len = 22 + (frame_idx % 3) * 8
+            draw.polygon([(x0, cy - 8), (x0 - flame_len, cy), (x0, cy + 8)], fill=(249, 115, 22))
+            draw.polygon([(x0, cy - 4), (x0 - int(flame_len * 0.6), cy), (x0, cy + 4)], fill=(254, 240, 138))
 
-        # Тень + колёса
-        draw.rounded_rectangle([x0 + 2, y0 + 3, x1 + 2, y1 + 3], radius=6, fill=(10, 14, 22))
-        wcol = (15, 18, 25)
-        draw.rectangle([x0 + 6, y0 - 3, x0 + 16, y0 + 2], fill=wcol)
-        draw.rectangle([x0 + 6, y1 - 2, x0 + 16, y1 + 3], fill=wcol)
-        draw.rectangle([x1 - 16, y0 - 3, x1 - 6, y0 + 2], fill=wcol)
-        draw.rectangle([x1 - 16, y1 - 2, x1 - 6, y1 + 3], fill=wcol)
+        # Мягкая тень под болидом
+        draw.rounded_rectangle([x0 + 4, y0 + 5, x1 + 4, y1 + 5], radius=9, fill=(9, 13, 22))
 
-        # Спойлер + корпус + полоса + кабина + фары
-        draw.rectangle([x0 - 2, y0 + 1, x0 + 4, y1 - 1], fill=dark_color)
-        draw.rounded_rectangle([x0 + 2, y0 + 1, x1, y1 - 1], radius=7, fill=color, outline=light_color, width=1)
-        draw.rectangle([x0 + 8, center_y - 1, x1 - 5, center_y + 1], fill=light_color)
-        draw.rounded_rectangle([x0 + 22, y0 + 4, x1 - 10, y1 - 4], radius=4, fill=(15, 23, 42))
-        draw.ellipse([x1 - 4, y0 + 3, x1, y0 + 7], fill=(254, 249, 195))
-        draw.ellipse([x1 - 4, y1 - 7, x1, y1 - 3], fill=(254, 249, 195))
+        # Широкие гоночные шины
+        wcol = (12, 15, 22)
+        draw.rounded_rectangle([x0 + 9, y0 - 4, x0 + 25, y0 + 3], radius=2, fill=wcol)
+        draw.rounded_rectangle([x0 + 9, y1 - 3, x0 + 25, y1 + 4], radius=2, fill=wcol)
+        draw.rounded_rectangle([x1 - 26, y0 - 4, x1 - 10, y0 + 3], radius=2, fill=wcol)
+        draw.rounded_rectangle([x1 - 26, y1 - 3, x1 - 10, y1 + 4], radius=2, fill=wcol)
 
-        # Номер болида на крыше
+        # Заднее антикрыло
+        draw.rounded_rectangle([x0 - 3, y0 + 1, x0 + 7, y1 - 1], radius=2, fill=dark_color, outline=light_color, width=1)
+
+        # Основной аэродинамический корпус
+        outline_col = (250, 204, 21) if is_leader else light_color
+        outline_w = 2 if is_leader else 1
+        draw.rounded_rectangle([x0 + 4, y0 + 1, x1, y1 - 1], radius=11, fill=color, outline=outline_col, width=outline_w)
+
+        # Гоночная полоса по центру
+        draw.rectangle([x0 + 10, cy - 2, x1 - 7, cy + 2], fill=light_color)
+
+        # Кабина пилота + шлем
+        draw.rounded_rectangle([x0 + 32, y0 + 6, x1 - 14, y1 - 6], radius=6, fill=(15, 23, 42), outline=(100, 116, 139), width=1)
+        draw.ellipse([x0 + 40, cy - 5, x0 + 51, cy + 5], fill=(248, 250, 252))
+
+        # Фары спереди
+        draw.ellipse([x1 - 6, y0 + 5, x1 - 1, y0 + 10], fill=(254, 249, 195))
+        draw.ellipse([x1 - 6, y1 - 10, x1 - 1, y1 - 5], fill=(254, 249, 195))
+
+        # Номер машины на капоте
         num_s = str(car_number)
-        nb = draw.textbbox((0, 0), num_s, font=self.font_bold_sm)
+        nb = draw.textbbox((0, 0), num_s, font=self.font_bold_md)
         nw, nh = nb[2] - nb[0], nb[3] - nb[1]
         num_col = (15, 23, 42) if car_number in (4, 9, 10) else (255, 255, 255)
-        draw.text((x0 + 13 - nw // 2, center_y - nh // 2 - 2), num_s, fill=num_col, font=self.font_bold_sm)
+        draw.text((x0 + 19 - nw // 2, cy - nh // 2 - 2), num_s, fill=num_col, font=self.font_bold_md)
 
-        # Плашка с @username (ставим слева от машины, а у самого старта — справа)
-        tag = label[:15]
+        # Плашка с @username (+ метка 1ST у лидера)
+        prefix = "★ " if is_leader else ""
+        tag = f"{prefix}{label[:14]}"
         tb = draw.textbbox((0, 0), tag, font=self.font_bold_sm)
         tw, th = tb[2] - tb[0], tb[3] - tb[1]
-        pad_x = 5
+        pad_x = 6
 
-        if x0 - tw - pad_x * 2 - 8 >= 6:
-            bx1 = x0 - 8
+        if x0 - tw - pad_x * 2 - 12 >= 6:
+            bx1 = x0 - 10
             bx0 = bx1 - tw - pad_x * 2
         else:
-            bx0 = x1 + 8
+            bx0 = x1 + 10
             bx1 = bx0 + tw + pad_x * 2
 
-        by0 = center_y - th // 2 - 3
-        by1 = center_y + th // 2 + 3
-        draw.rounded_rectangle([bx0, by0, bx1, by1], radius=5, fill=(15, 23, 42), outline=color, width=1)
-        draw.text((bx0 + pad_x, by0 + 1), tag, fill=(248, 250, 252), font=self.font_bold_sm)
+        by0 = cy - th // 2 - 4
+        by1 = cy + th // 2 + 4
+        tag_outline = (250, 204, 21) if is_leader else color
+        draw.rounded_rectangle([bx0, by0, bx1, by1], radius=6, fill=(15, 23, 42), outline=tag_outline, width=2 if is_leader else 1)
+        draw.text((bx0 + pad_x, by0 + 2), tag, fill=(254, 240, 138) if is_leader else (248, 250, 252), font=self.font_bold_sm)
 
     def generate_video(
         self,
@@ -1231,21 +1338,16 @@ class RaceVideoGenerator:
         output_path: str,
     ) -> List[RacerEntry]:
         """
-        Рендерит компактный 15-секундный MP4 со звуком, стартовым светофором и follow-камерой.
-        Возвращает итоговый рейтинг участников (1-е место ... последнее место).
+        Рендерит компактный 15-секундный MP4 со звуком, стартовым светофором,
+        крупной 2D follow-камерой (3 полосы сверху, лидер, 2 снизу) и напряжённой борьбой.
         """
         total_frames = RACE_DURATION_SEC * RACE_FPS
-        positions, boosts, ranking, winner_finish_sec = self._simulate_race(racers, total_frames)
+        positions, boosts, ranking, winner_finish_sec, overtake_times = self._simulate_race(racers, total_frames)
 
-        # Генерируем временный WAV со звуками старта, газа и финиша
         tmp_wav = tempfile.NamedTemporaryFile(suffix=".wav", delete=False)
         wav_path = tmp_wav.name
         tmp_wav.close()
-        self._synthesize_race_audio(wav_path, racers, positions, boosts, winner_finish_sec)
-
-        track_top = self.HUD_HEIGHT + self.CURB_HEIGHT
-        track_bottom = self.HEIGHT - self.CURB_HEIGHT
-        lane_h = (track_bottom - track_top) / MAX_CARS
+        self._synthesize_race_audio(wav_path, racers, positions, boosts, winner_finish_sec, overtake_times)
 
         ffmpeg_exe = imageio_ffmpeg.get_ffmpeg_exe()
         cmd = [
@@ -1275,63 +1377,154 @@ class RaceVideoGenerator:
 
         confetti = [
             (
-                random.randint(60, self.WIDTH - 60),
-                random.randint(60, self.HEIGHT - 60),
+                random.randint(40, self.WIDTH - 40),
+                random.randint(40, self.HEIGHT - 40),
                 random.choice(self.CAR_PALETTE),
                 random.randint(4, 8),
             )
-            for _ in range(45)
+            for _ in range(48)
         ]
 
-        podium_start_frame = int((winner_finish_sec + 0.40) * RACE_FPS)
-        max_cam_x = max(0.0, self.WORLD_FINISH_X + 145.0 - self.WIDTH)
+        finish_frame = int(winner_finish_sec * RACE_FPS)
+        podium_start_frame = int((winner_finish_sec + 0.42) * RACE_FPS)
+        max_cam_x = max(0.0, self.WORLD_FINISH_X + 185.0 - self.WIDTH)
+        max_cam_y = max(0.0, float(self.WORLD_H - self.VIEW_H))
+
+        # Стартуем камеру по центру решётки (видны средние полосы)
         cam_x = 0.0
+        cam_y = max_cam_y * 0.50
+
+        prev_leader_car: Optional[int] = None
+        overtake_banner_until = -1.0
+        overtake_banner_text = ""
 
         try:
             for f in range(total_frames):
                 elapsed_sec = f / float(RACE_FPS)
-                leader = max(racers, key=lambda r: positions[r.car_number][f])
+                ordered_now = sorted(racers, key=lambda r: positions[r.car_number][f], reverse=True)
+                leader = ordered_now[0]
+                runner_up = ordered_now[1] if len(ordered_now) > 1 else None
                 leader_x = positions[leader.car_number][f]
+                leader_y = self._lane_center_world_y(leader.car_number)
+                leader_boosting = boosts[leader.car_number][f]
 
-                # Плавная follow-камера за лидером (во время светофора стоит на старте)
+                # Фиксируем смену лидера для баннера «⚡ ОБГОН!»
+                if elapsed_sec >= self.GO_TIME + 0.55 and f < finish_frame:
+                    if prev_leader_car is not None and leader.car_number != prev_leader_car:
+                        overtake_banner_until = elapsed_sec + 1.05
+                        overtake_banner_text = f"⚡ ОБГОН! Новый лидер: #{leader.car_number} {leader.display_handle}"
+                    prev_leader_car = leader.car_number
+
+                # 2D Follow-камера: следит за лидером по X и по Y (~3 полосы сверху, 2 снизу!)
                 if elapsed_sec < self.GO_TIME:
                     target_cam_x = 0.0
+                    target_cam_y = max_cam_y * 0.50
                 else:
-                    target_cam_x = max(0.0, min(max_cam_x, leader_x - self.WIDTH * 0.72))
-                cam_x += (target_cam_x - cam_x) * 0.14
+                    target_cam_x = max(0.0, min(max_cam_x, leader_x - self.WIDTH * 0.68))
+                    # Помещаем лидера на ~56% высоты viewport -> сверху ~3 полосы, снизу ~2 полосы
+                    target_cam_y = max(0.0, min(max_cam_y, leader_y - self.VIEW_H * 0.56))
 
-                frame = Image.new("RGB", (self.WIDTH, self.HEIGHT), (15, 23, 42))
-                draw = ImageDraw.Draw(frame)
+                cam_x += (target_cam_x - cam_x) * 0.16
+                cam_y += (target_cam_y - cam_y) * 0.11
 
-                # 1. Бегущая трасса
-                self._draw_scrolling_track(draw, cam_x)
+                # Лёгкая динамическая тряска камеры на старте и при турбо-ускорении
+                shake_x = 0.0
+                shake_y = 0.0
+                if (self.GO_TIME <= elapsed_sec < self.GO_TIME + 0.35) or (leader_boosting and f < finish_frame):
+                    shake_x = random.uniform(-1.5, 1.5)
+                    shake_y = random.uniform(-1.2, 1.2)
 
-                # 2. Машины (в экранных координатах world_x - cam_x)
+                draw_cam_x = cam_x + shake_x
+                draw_cam_y = max(0.0, min(max_cam_y, cam_y + shake_y))
+
+                progress_ratio = max(0.0, min(1.0, (leader_x - self.WORLD_START_X) / (self.WORLD_FINISH_X - self.WORLD_START_X)))
+                is_final_stretch = (progress_ratio >= 0.78) and (f < finish_frame)
+
+                # --- РЕНДЕР VIEWPORT ТРАССЫ (отдельный слой -> 100% без залезания на HUD) ---
+                vp = Image.new("RGB", (self.WIDTH, self.VIEW_H), (15, 23, 42))
+                vp_draw = ImageDraw.Draw(vp)
+
+                self._draw_viewport_track(
+                    draw=vp_draw,
+                    cam_x=draw_cam_x,
+                    cam_y=draw_cam_y,
+                    leader_car_num=leader.car_number,
+                    elapsed_sec=elapsed_sec,
+                    frame_idx=f,
+                    high_speed=leader_boosting or is_final_stretch,
+                )
+
+                # Рисуем машины в координатах viewport
                 for r in racers:
-                    lane_idx = r.car_number - 1
-                    cy = int(track_top + (lane_idx + 0.5) * lane_h)
-                    sx = positions[r.car_number][f] - cam_x
+                    sx = positions[r.car_number][f] - draw_cam_x
+                    sy = self._lane_center_world_y(r.car_number) - draw_cam_y
                     self._draw_car(
-                        draw=draw,
+                        draw=vp_draw,
                         screen_nose_x=sx,
-                        center_y=cy,
+                        screen_center_y=sy,
                         car_number=r.car_number,
                         label=r.display_handle,
                         is_boosting=boosts[r.car_number][f],
+                        is_leader=(r.car_number == leader.car_number and elapsed_sec >= self.GO_TIME),
                         frame_idx=f,
                     )
 
-                # 3. Стартовое табло сверху (3 красных круга -> зелёный СТАРТ!)
-                self._draw_start_gantry(draw, elapsed_sec)
+                # Индикатор ближайшего преследователя (2-е место), если он сейчас за кадром сверху/снизу!
+                if runner_up and elapsed_sec >= self.GO_TIME + 0.4 and f < podium_start_frame:
+                    ru_sy = self._lane_center_world_y(runner_up.car_number) - draw_cam_y
+                    gap_m = max(1, int((leader_x - positions[runner_up.car_number][f]) / 3.5))
+                    if ru_sy < 8 or ru_sy > self.VIEW_H - 8:
+                        arrow = "▲" if ru_sy < 8 else "▼"
+                        badge_txt = f"{arrow} 2-й: #{runner_up.car_number} {runner_up.display_handle[:11]} (-{gap_m}м)"
+                        bb = vp_draw.textbbox((0, 0), badge_txt, font=self.font_bold_sm)
+                        bw, bh = bb[2] - bb[0], bb[3] - bb[1]
+                        bx0 = self.WIDTH - bw - 22
+                        by0 = 8 if ru_sy < 8 else self.VIEW_H - bh - 16
+                        ru_col = self.CAR_PALETTE[runner_up.car_number - 1]
+                        vp_draw.rounded_rectangle([bx0, by0, bx0 + bw + 14, by0 + bh + 8], radius=7, fill=(15, 23, 42), outline=ru_col, width=2)
+                        vp_draw.text((bx0 + 7, by0 + 3), badge_txt, fill=(248, 250, 252), font=self.font_bold_sm)
 
-                # 4. Компактная верхняя панель HUD + мини-карта прогресса
+                # Стартовое табло с 3 красными кругами сверху viewport
+                self._draw_start_gantry(vp_draw, elapsed_sec)
+
+                # Всплывающий баннер «⚡ ОБГОН!» или «🔥 ФИНИШНАЯ ПРЯМАЯ!»
+                if elapsed_sec <= overtake_banner_until and f < finish_frame:
+                    ob = vp_draw.textbbox((0, 0), overtake_banner_text, font=self.font_bold_md)
+                    ow, oh = ob[2] - ob[0], ob[3] - ob[1]
+                    ox = 12
+                    oy = self.VIEW_H - oh - 18
+                    vp_draw.rounded_rectangle([ox, oy, ox + ow + 18, oy + oh + 10], radius=8, fill=(15, 23, 42), outline=(250, 204, 21), width=2)
+                    vp_draw.text((ox + 9, oy + 4), overtake_banner_text, fill=(254, 240, 138), font=self.font_bold_md)
+                elif is_final_stretch:
+                    fin_txt = "🔥 ФИНИШНАЯ ПРЯМАЯ!"
+                    fb = vp_draw.textbbox((0, 0), fin_txt, font=self.font_bold_md)
+                    fw, fh = fb[2] - fb[0], fb[3] - fb[1]
+                    fx = 12
+                    fy = self.VIEW_H - fh - 18
+                    pulse_col = (239, 68, 68) if (f // 4) % 2 == 0 else (250, 204, 21)
+                    vp_draw.rounded_rectangle([fx, fy, fx + fw + 18, fy + fh + 10], radius=8, fill=(15, 23, 42), outline=pulse_col, width=2)
+                    vp_draw.text((fx + 9, fy + 4), fin_txt, fill=(254, 226, 226), font=self.font_bold_md)
+
+                # Короткая вспышка фотофиниша при пересечении линии
+                if finish_frame <= f <= finish_frame + 2:
+                    vp_draw.rectangle([0, 0, self.WIDTH - 1, self.VIEW_H - 1], outline=(254, 249, 195), width=6)
+
+                # --- СОБИРАЕМ ИТОГОВЫЙ КАДР (HUD сверху + viewport снизу) ---
+                frame = Image.new("RGB", (self.WIDTH, self.HEIGHT), (15, 23, 42))
+                frame.paste(vp, (0, self.HUD_HEIGHT))
+                draw = ImageDraw.Draw(frame)
+
+                # Верхняя панель HUD
                 draw.rectangle([0, 0, self.WIDTH, self.HUD_HEIGHT], fill=(15, 23, 42))
+                draw.line([(0, self.HUD_HEIGHT - 1), (self.WIDTH, self.HUD_HEIGHT - 1)], fill=(51, 65, 85), width=2)
                 draw.text((12, 8), f"ГОНКА #{race_id}", fill=(248, 250, 252), font=self.font_bold_lg)
-                race_clock = max(0.0, elapsed_sec - self.GO_TIME)
-                draw.text((135, 11), f"{race_clock:04.1f}с", fill=(148, 163, 184), font=self.font_bold_md)
 
+                race_clock = max(0.0, elapsed_sec - self.GO_TIME)
+                draw.text((132, 11), f"{race_clock:04.1f}с", fill=(148, 163, 184), font=self.font_bold_md)
+
+                # Живая плашка лидера справа в HUD
                 lead_col = self.CAR_PALETTE[leader.car_number - 1]
-                lead_txt = f"ЛИДЕР: #{leader.car_number} {leader.display_handle}"
+                lead_txt = f"1-Й: #{leader.car_number} {leader.display_handle}"
                 lb = draw.textbbox((0, 0), lead_txt, font=self.font_bold_md)
                 lw = lb[2] - lb[0]
                 draw.rounded_rectangle(
@@ -1343,25 +1536,26 @@ class RaceVideoGenerator:
                 )
                 draw.text((self.WIDTH - lw - 18, 10), lead_txt, fill=(248, 250, 252), font=self.font_bold_md)
 
-                # Мини-радар всей дистанции (полоска снизу HUD)
-                bar_x0, bar_x1, bar_y = 12, self.WIDTH - 12, 39
+                # Мини-радар всей дистанции (все 10 машин) внизу HUD
+                bar_x0, bar_x1, bar_y = 12, self.WIDTH - 12, 42
                 draw.rounded_rectangle([bar_x0, bar_y - 3, bar_x1, bar_y + 3], radius=3, fill=(30, 41, 59))
                 span = self.WORLD_FINISH_X - self.WORLD_START_X
                 for r in racers:
                     prog = max(0.0, min(1.0, (positions[r.car_number][f] - self.WORLD_START_X) / span))
                     dx = int(bar_x0 + prog * (bar_x1 - bar_x0))
                     cc = self.CAR_PALETTE[r.car_number - 1]
-                    draw.ellipse([dx - 4, bar_y - 4, dx + 4, bar_y + 4], fill=cc)
+                    rad = 5 if r.car_number == leader.car_number else 3
+                    draw.ellipse([dx - rad, bar_y - rad, dx + rad, bar_y + rad], fill=cc)
 
-                # 5. Финишный баннер подиума
+                # Финишный баннер подиума с конфетти
                 if f >= podium_start_frame:
-                    for cx, cy_c, ccol, csz in confetti:
+                    for cx_c, cy_c, ccol, csz in confetti:
                         cy_anim = (cy_c + (f - podium_start_frame) * 3) % self.HEIGHT
-                        draw.rectangle([cx, cy_anim, cx + csz, cy_anim + csz], fill=ccol)
+                        draw.rectangle([cx_c, cy_anim, cx_c + csz, cy_anim + csz], fill=ccol)
 
-                    box_w, box_h = 410, 178
+                    box_w, box_h = 420, 182
                     bx0 = (self.WIDTH - box_w) // 2
-                    by0 = (self.HEIGHT - box_h) // 2 + 10
+                    by0 = (self.HEIGHT - box_h) // 2 + 12
                     draw.rounded_rectangle(
                         [bx0, by0, bx0 + box_w, by0 + box_h],
                         radius=14,
@@ -1387,7 +1581,7 @@ class RaceVideoGenerator:
                         if idx < len(ranking):
                             w = ranking[idx]
                             line = f"{m_label}  #{w.car_number}  {w.display_handle}"
-                            draw.text((bx0 + 34, by0 + 62 + idx * 34), line, fill=m_col, font=self.font_bold_lg)
+                            draw.text((bx0 + 34, by0 + 64 + idx * 34), line, fill=m_col, font=self.font_bold_lg)
 
                 proc.stdin.write(frame.tobytes())
 
@@ -1511,13 +1705,27 @@ async def send_gifts_for_amount(
                 gifts_sent += 1
                 stars_spent += cost
                 remaining -= cost
-                await asyncio.sleep(0.25)  # Небольшая пауза во избежание flood-limit
+                await asyncio.sleep(0.30)  # Небольшая пауза во избежание flood-limit
             else:
-                # Например, подарок закончился или не хватает звёзд на балансе бота
                 err_desc = str(res.get("description", ""))
+                err_low = err_desc.lower()
+                retry_after = res.get("parameters", {}).get("retry_after")
+                if retry_after:
+                    await asyncio.sleep(int(retry_after) + 1)
+                    continue
+
                 logger.warning(f"Не удалось отправить подарок {gift_id} ({cost}⭐) юзеру {user_id}: {err_desc}")
-                if "not enough" in err_desc.lower() or "balance" in err_desc.lower():
-                    # Если не хватает звёзд на балансе бота — прекращаем попытки и сохраняем остаток в копилку
+                if "not enough" in err_low or "balance" in err_low or "blocked" in err_low or "user not found" in err_low:
+                    # Уведомляем админа, а звёзды безопасно сохраняются в копилке игрока
+                    try:
+                        await bot.send_message(
+                            ADMIN_ID,
+                            f"⚠️ <b>Не удалось выдать подарок ({cost}⭐) игроку <code>{user_id}</code></b>\n"
+                            f"Причина Telegram API: <code>{err_desc}</code>\n"
+                            f"Остаток <b>{remaining} ⭐</b> сохранён игроку в копилку.",
+                        )
+                    except Exception:
+                        pass
                     return gifts_sent, stars_spent, remaining
                 break
 
@@ -1557,7 +1765,7 @@ async def distribute_race_prizes(
         gifts_sent, spent, remainder = await send_gifts_for_amount(
             user_id=racer.user_id,
             target_stars=share_stars,
-            gift_caption=f"🏆 {place} место в Гонке #{race_id} (@cars_race_1)!",
+            gift_caption=f"🏆 {place} место в Гонке #{race_id} ({CHANNEL_ID})!",
         )
         await db.add_piggy_balance(
             user_id=racer.user_id,
@@ -2317,7 +2525,7 @@ async def on_successful_payment(message: Message) -> None:
         rich_p(f"📺 Видео гонки со звуком выйдет в {CHANNEL_ID} ровно в начале следующего часа по МСК. Удачи!"),
         rich_button_row(
             [
-                rich_btn("📢 Перейти в канал", url="https://t.me/cars_race_1", style="primary"),
+                rich_btn("📢 Перейти в канал", url=CHANNEL_URL, style="primary"),
                 rich_btn("🏎 Статус заезда", callback_data="refresh_menu"),
             ],
             align="center",
@@ -2335,7 +2543,7 @@ async def on_successful_payment(message: Message) -> None:
         fallback_html=fb_html,
         fallback_keyboard=[
             [
-                {"text": "📢 Перейти в канал", "url": "https://t.me/cars_race_1", "style": "primary"},
+                {"text": "📢 Перейти в канал", "url": CHANNEL_URL, "style": "primary"},
                 {"text": "🏎 Статус заезда", "callback_data": "refresh_menu"},
             ]
         ],
@@ -2429,7 +2637,7 @@ async def cb_claim_piggy(callback: CallbackQuery) -> None:
     gifts_sent, spent, remainder = await send_gifts_for_amount(
         user_id=user_id,
         target_stars=bal,
-        gift_caption="🐷 Подарок из копилки Car Race (@cars_race_1)!",
+        gift_caption=f"🐷 Подарок из копилки Car Race ({CHANNEL_ID})!",
     )
 
     if gifts_sent > 0:
@@ -2501,23 +2709,63 @@ async def cmd_admin(message: Message) -> None:
 
     stats = await db.get_stats_summary()
     race = await db.get_active_race()
+    star_bal = await raw_api.get_my_star_balance()
+    star_bal_str = f"{star_bal} ⭐" if star_bal is not None else "не удалось получить"
     active_info = f"Гонка #{race['id']} ({race['status']})" if race else "нет"
     bets_now = len(await db.get_race_bets(race["id"])) if race else 0
 
     text = (
         f"🛠 <b>Админ-панель Car Race</b>\n\n"
         f"🕒 Текущее время МСК: <b>{now_msk().strftime('%H:%M:%S')}</b>\n"
+        f"⭐ Реальный баланс бота: <b>{star_bal_str}</b>\n"
         f"📢 Канал: <b>{CHANNEL_ID}</b>\n"
         f"🏁 Активный заезд: <b>{active_info}</b> ({bets_now}/{MAX_CARS} машин)\n"
         f"✅ Завершено гонок: <b>{stats['finished_races']}</b>\n"
         f"👥 Игроков в базе: <b>{stats['users_count']}</b>\n"
-        f"⭐ Оборот реальных ставок: <b>{stats['real_volume']} ⭐</b> ({stats['real_bets']} ставок)\n\n"
+        f"💰 Оборот реальных ставок: <b>{stats['real_volume']} ⭐</b> ({stats['real_bets']} ставок)\n\n"
         f"<b>Команды администратора:</b>\n"
-        f"• /test_race — мгновенно запустить тестовую гонку (видео со звуком + таблица) в {CHANNEL_ID}\n"
+        f"• /test_race — запустить тестовую гонку (видео + таблица) в {CHANNEL_ID}\n"
+        f"• /test_gift — проверить выдачу реального подарка (15 ⭐) себе на аккаунт\n"
         f"• /force_race — досрочно запустить текущий реальный заезд\n"
         f"• /announce — повторно отправить пост о наборе в {CHANNEL_ID}"
     )
     await message.answer(text)
+
+
+@router.message(Command("test_gift"))
+async def cmd_test_gift(message: Message) -> None:
+    """Тестовая отправка самого дешёвого подарка (15 ⭐) админу для 100% проверки sendGift."""
+    if not is_admin(message.from_user.id if message.from_user else None):
+        return
+
+    bal = await raw_api.get_my_star_balance()
+    gifts = await raw_api.get_available_gifts()
+    if not gifts:
+        await message.answer("❌ Не удалось получить каталог подарков (getAvailableGifts пуст).")
+        return
+
+    cheapest = min(gifts, key=lambda g: int(g["star_count"]))
+    cost = int(cheapest["star_count"])
+    if bal is not None and bal < cost:
+        await message.answer(
+            f"⚠️ На балансе бота сейчас <b>{bal} ⭐</b>, а минимальный подарок стоит <b>{cost} ⭐</b>.\n"
+            f"Сделай одну тестовую ставку на 15 ⭐ в боте, и затем снова вызови /test_gift."
+        )
+        return
+
+    res = await raw_api.send_gift(
+        user_id=ADMIN_ID,
+        gift_id=str(cheapest["id"]),
+        text=f"🧪 Тест автовыдачи призов Car Race ({CHANNEL_ID})!",
+    )
+    if res.get("ok"):
+        new_bal = await raw_api.get_my_star_balance()
+        await message.answer(
+            f"✅ <b>Подарок за {cost} ⭐ успешно отправлен тебе!</b>\n"
+            f"⭐ Остаток на балансе бота: <b>{new_bal} ⭐</b>"
+        )
+    else:
+        await message.answer(f"❌ Ошибка sendGift: <code>{res.get('description')}</code>")
 
 
 @router.message(Command("announce"))
