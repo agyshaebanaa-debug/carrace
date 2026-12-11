@@ -98,6 +98,13 @@ ADMIN_ID: int = 8968493605
 CHANNEL_ID: str = "@cars_race_1"
 
 # Параметры ставок и экономики
+MIN_BET: int = 15               # Минимальная ставка (Stars)
+MAX_BET: int = 50               # Максимальная ставка (Stars)
+MAX_CARS: int = 10              # Количество машин (1 машина = 1 игрок)
+MIN_PARTICIPANTS: int = 3       # Минимум участников, иначе автовозврат Stars
+COMMISSION_RATE: float = 0.20   # 20% остаётся на балансе бота
+PRIZE_SPLITS: Tuple[float, float, float] = (0.50, 0.30, 0.20)  # Доли 80% фонда для топ-3
+
 # Параметры расписания и видео (строго по МСК — UTC+3)
 MSK_TZ = timezone(timedelta(hours=3))
 BET_CLOSE_MINUTE: int = 55      # В XX:55 МСК ставки закрываются и стартует рендер видео
@@ -120,6 +127,40 @@ logging.basicConfig(
     datefmt="%H:%M:%S",
 )
 logger = logging.getLogger("CarRaceBot")
+
+
+# ==============================================================================
+# 4. МОДЕЛИ ДАННЫХ И СОСТОЯНИЯ FSM
+# ==============================================================================
+@dataclass
+class RacerEntry:
+    """Участник конкретного заезда."""
+
+    car_number: int
+    user_id: int
+    username: str
+    full_name: str
+    stars: int
+    charge_id: str = ""
+    is_dummy: bool = False
+
+    @property
+    def display_handle(self) -> str:
+        """Короткий идентификатор для видео и таблицы (@username или имя)."""
+        if self.username:
+            return f"@{self.username}"
+        return self.full_name or f"Игрок_{self.car_number}"
+
+    @property
+    def display_name(self) -> str:
+        """Отображаемое имя для столбца «Имя» в таблице результатов."""
+        return self.full_name or self.username or f"Игрок #{self.car_number}"
+
+
+class BetStates(StatesGroup):
+    """Состояния ввода суммы ставки вручную (15–50 ⭐)."""
+
+    waiting_amount = State()
 
 
 # ==============================================================================
@@ -1487,6 +1528,50 @@ async def distribute_race_prizes(
     ranking: List[RacerEntry],
     is_test_race: bool = False,
 ) -> Dict[int, str]:
+    """
+    Рассчитывает призовой фонд (80% банка -> 50% / 30% / 20% для топ-3),
+    автоматически выдаёт подарки Telegram через sendGift, остаток < 15 ⭐
+    зачисляет в копилку игрока и отправляет победителю личное уведомление.
+    """
+    total_pool = sum(r.stars for r in ranking)
+    prize_pool = int(total_pool * (1.0 - COMMISSION_RATE))
+
+    prize_labels: Dict[int, str] = {}
+    placements_to_save: List[Tuple[int, int, int]] = []
+
+    for idx, racer in enumerate(ranking):
+        place = idx + 1
+        if place > len(PRIZE_SPLITS):
+            prize_labels[racer.car_number] = "—"
+            placements_to_save.append((racer.car_number, place, 0))
+            continue
+
+        share_stars = int(round(prize_pool * PRIZE_SPLITS[idx]))
+        placements_to_save.append((racer.car_number, place, share_stars))
+
+        if is_test_race or racer.is_dummy:
+            prize_labels[racer.car_number] = f"🎁 ~{share_stars} ⭐ (тест)"
+            continue
+
+        gifts_sent, spent, remainder = await send_gifts_for_amount(
+            user_id=racer.user_id,
+            target_stars=share_stars,
+            gift_caption=f"🏆 {place} место в Гонке #{race_id} (@cars_race_1)!",
+        )
+        await db.add_piggy_balance(
+            user_id=racer.user_id,
+            stars=remainder,
+            won=True,
+            gifts=gifts_sent,
+        )
+
+        parts: List[str] = []
+        if gifts_sent > 0:
+            parts.append(f"🎁 {gifts_sent} под. ({spent}⭐)")
+        if remainder > 0:
+            parts.append(f"🐷 +{remainder}⭐")
+        prize_labels[racer.car_number] = " + ".join(parts) if parts else f"{share_stars} ⭐"
+
         # Личное уведомление победителю (с кнопкой внутри сообщения)
         try:
             dm_blocks = [
