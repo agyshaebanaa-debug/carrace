@@ -1108,9 +1108,10 @@ class RaceVideoGenerator:
         bx1 = bx0 + box_w
         by1 = by0 + box_h
 
-        # Крепления табло к верху кадра
-        draw.rectangle([bx0 + 28, self.HUD_HEIGHT, bx0 + 36, by0 + 4], fill=(51, 65, 85))
-        draw.rectangle([bx1 - 36, self.HUD_HEIGHT, bx1 - 28, by0 + 4], fill=(51, 65, 85))
+        # Крепления табло к верху кадра (рисуем только пока табло ниже панели HUD)
+        if by0 + 4 > self.HUD_HEIGHT:
+            draw.rectangle([bx0 + 28, self.HUD_HEIGHT, bx0 + 36, by0 + 4], fill=(51, 65, 85))
+            draw.rectangle([bx1 - 36, self.HUD_HEIGHT, bx1 - 28, by0 + 4], fill=(51, 65, 85))
 
         # Корпус табло
         draw.rounded_rectangle(
